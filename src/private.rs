@@ -65,18 +65,8 @@ pub fn replace(path: &Path, content: &[u8]) -> std::io::Result<()> {
 #[cfg(windows)]
 pub fn restrict(dir: &Path) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
-    // Full paths: a program of the same name in the current folder is never run.
-    let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows")).join("System32");
-    let out = Command::new(system.join("whoami.exe")).args(["/user", "/fo", "csv", "/nh"]).stdin(Stdio::null()).stderr(Stdio::null()).output()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let sid = text
-        .trim()
-        .rsplit(',')
-        .next()
-        .map(|s| s.trim().trim_matches('"'))
-        .filter(|s| s.starts_with("S-1-") && s.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'S'))
-        .ok_or_else(|| std::io::Error::other("cannot tell which account this is"))?
-        .to_string();
+    let system = system_folder();
+    let sid = current_sid()?;
     let status = Command::new(system.join("icacls.exe"))
         .arg(dir)
         .args(["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F"), "/grant:r", "*S-1-5-18:(OI)(CI)F"])
@@ -87,6 +77,28 @@ pub fn restrict(dir: &Path) -> std::io::Result<()> {
         .stderr(Stdio::null())
         .status()?;
     if status.success() { Ok(()) } else { Err(std::io::Error::other(format!("icacls could not limit {} to this account", dir.display()))) }
+}
+
+/// `C:\Windows\System32`. Programs are run by full path, so one of the same name in the
+/// current folder never is.
+#[cfg(windows)]
+fn system_folder() -> std::path::PathBuf {
+    std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows")).join("System32")
+}
+
+/// The security id of the account this program runs as (`S-1-5-21-...`).
+#[cfg(windows)]
+fn current_sid() -> std::io::Result<String> {
+    use std::process::{Command, Stdio};
+    let out = Command::new(system_folder().join("whoami.exe")).args(["/user", "/fo", "csv", "/nh"]).stdin(Stdio::null()).stderr(Stdio::null()).output()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim()
+        .rsplit(',')
+        .next()
+        .map(|s| s.trim().trim_matches('"'))
+        .filter(|s| s.starts_with("S-1-") && s.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'S'))
+        .map(str::to_string)
+        .ok_or_else(|| std::io::Error::other("cannot tell which account this is"))
 }
 
 #[cfg(not(windows))]
@@ -118,20 +130,26 @@ mod tests {
     }
 
     /// On Windows the folder loses inherited access and the broad groups: only this
-    /// account and the system account remain.
+    /// account and the system account remain (one entry when this account is the system).
     #[cfg(windows)]
     #[test]
     fn a_folder_is_closed_to_other_accounts() {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("wallet");
         create_dir(&sub).unwrap();
-        let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap().join("System32");
-        let out = std::process::Command::new(system.join("icacls.exe")).arg(&sub).output().unwrap();
+        let me = current_sid().unwrap();
+        // Every entry as "SID inherited", by security id so names in any language compare.
+        let script =
+            format!("(Get-Acl -LiteralPath '{}').Access | ForEach-Object {{ $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value + ' ' + $_.IsInherited }}", sub.display());
+        let ps = system_folder().join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        let out = std::process::Command::new(ps).args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).to_string();
-        // One line per entry: the path and this account on the first, SYSTEM next, then
-        // the summary line. Nothing inherited ("(I)") is left.
-        assert!(!text.contains("(I)"), "no inherited entries: {text}");
-        let entries = text.lines().filter(|l| l.contains(":(")).count();
-        assert_eq!(entries, 2, "this account and SYSTEM only: {text}");
+        let entries: std::collections::BTreeSet<(String, String)> = text.lines().filter_map(|l| l.trim().split_once(' ')).map(|(sid, inherited)| (sid.to_string(), inherited.to_string())).collect();
+        let want: std::collections::BTreeSet<(String, String)> = [me.clone(), "S-1-5-18".to_string()].into_iter().map(|sid| (sid, "False".to_string())).collect();
+        assert_eq!(
+            entries, want,
+            "only this account ({me}) and SYSTEM, nothing inherited:
+{text}"
+        );
     }
 }

@@ -44,18 +44,16 @@ pub fn check(current: &str) -> Result<Option<Release>, String> {
 
 /// `curl` from the system folder on Windows (not whatever a `curl.exe` next to the app is).
 fn curl() -> Command {
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
         let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
         let mut c = Command::new(root.join("System32").join("curl.exe"));
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashes up
-        }
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashes up
         c
-    } else {
-        Command::new("curl")
     }
+    #[cfg(not(windows))]
+    Command::new("curl")
 }
 
 fn fetch(url: &str) -> Result<String, String> {
