@@ -59,7 +59,7 @@ A seed or test node does not need a paid server:
   public IP address; the `linux-aarch64` release runs on them.
 - **Google Cloud `e2-micro`**: one small machine in some US regions, with 30 GB of disk: enough
   while the test network is young (the node cannot prune old nonblocks from the command line
-  yet, see the issues).
+  yet, see [#2](https://github.com/ailewang/nothings-chain-node-rust/issues/2)).
 - **A computer at home** that stays on, with the port forwarded on the router.
 
 Free offers change; check their current terms. The install is in [docs/SERVER.md](docs/SERVER.md).

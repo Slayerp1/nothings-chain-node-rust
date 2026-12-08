@@ -39,18 +39,20 @@ Done:
   that Ed25519 + ML-DSA-44). The ML-DSA code is tested on its portable and x86 AVX2 paths
   (Intel Core i5-14600KF) and checked byte for byte against a second, independent
   implementation (`tests/mldsa_crosscheck.rs`). Its ARM (NEON) path was tested natively with
-  ML-DSA-44 and runs in the tests on any ARM machine, but has not been run with ML-DSA-87 yet.
-  SLH-DSA has no second implementation to compare with in this repository yet.
+  ML-DSA-44 and runs in the tests on any ARM machine, but has not been run with ML-DSA-87 yet ([#11](https://github.com/ailewang/nothings-chain-node-rust/issues/11)).
+  SLH-DSA has no second implementation to compare with in this repository yet ([#6](https://github.com/ailewang/nothings-chain-node-rust/issues/6)).
 - Continuous integration: formatting, lints and every test on Linux and Windows for every
   change (`.github/workflows/ci.yml`).
 
 Open:
 
 - Coverage-guided fuzzing (`cargo fuzz`, needs the nightly toolchain, easiest on Linux).
-- `cargo deny` (licences, sources, duplicate crates) and a reproducible build.
-- A password on the wallet file, and owner-only permissions for it on Windows.
+- `cargo deny` (licences, sources, duplicate crates) ([#3](https://github.com/ailewang/nothings-chain-node-rust/issues/3)) and a reproducible build ([#4](https://github.com/ailewang/nothings-chain-node-rust/issues/4)).
+- A password on the wallet file, and owner-only permissions for it on Windows ([#1](https://github.com/ailewang/nothings-chain-node-rust/issues/1)).
 - A decision about majority mining power (checkpoints, a maximum reorganisation depth, merged
-  mining or another proof of work). Changing the proof of work is only cheap before launch.
+  mining or another proof of work). Changing the proof of work is only cheap before launch
+  ([#7](https://github.com/ailewang/nothings-chain-node-rust/issues/7)).
+- Signed release files ([#5](https://github.com/ailewang/nothings-chain-node-rust/issues/5)).
 
 ## Before launch
 
@@ -59,7 +61,7 @@ the date announced at least four weeks ahead, everyone (the maintainer included)
 same moment. Before a date is set:
 
 - The public test network runs for weeks with several independent nodes in different places,
-  through difficulty changes, splits and restarts.
+  through difficulty changes, splits and restarts ([#9](https://github.com/ailewang/nothings-chain-node-rust/issues/9)).
 - Several seed nodes run by different people, listed in
   [contrib/seeds](../contrib/seeds/README.md).
 - The final genesis, mined on the launch day with
@@ -76,21 +78,24 @@ same moment. Before a date is set:
 
   Both were run with the earlier Ed25519 + ML-DSA-44 signatures (payments about 4 KB). With
   ML-DSA-87 + SLH-DSA payments are about 37 KB and take about 0.4 s to sign, so these tests,
-  above all the 1,500-payment flood, should be repeated.
+  above all the 1,500-payment flood, should be repeated ([#8](https://github.com/ailewang/nothings-chain-node-rust/issues/8)).
 - Mining on a graphics card on a Linux server with a real card (the steps are in
   [SERVER.md](SERVER.md) but have not been run on such a server yet).
 
 ## Known gaps
 
 - The `nothings` terminal program has no contracts yet (shared addresses, savings, swaps)
-  beyond `wallet key`; Nothings Core and the library have them.
+  beyond `wallet key`; Nothings Core and the library have them ([#10](https://github.com/ailewang/nothings-chain-node-rust/issues/10)).
 - Pruning (deleting old nonblock files) is in the library but has no option in `nothings` or
-  Nothings Core yet.
+  Nothings Core yet ([#2](https://github.com/ailewang/nothings-chain-node-rust/issues/2)).
 - No checkpoints, assumed-valid nonblock or minimum chain work are set: they are taken from the
   real chain at launch (see [DESIGN.md](DESIGN.md), section 3c).
 - Payment channels are possible with the policy parts but not built.
 - Data folders from before 0.2.0 cannot be read (`WrongGenesis`): delete the chain folder and
   the node syncs again. Wallet words and addresses are unchanged.
+
+All open work is in the [issues](https://github.com/ailewang/nothings-chain-node-rust/issues); small, self-contained ones are marked
+`good first issue`.
 
 ## Build and test
 
