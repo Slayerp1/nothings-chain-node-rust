@@ -21,8 +21,8 @@ the server itself (see [Mining on a graphics card](#mining-on-a-graphics-card)).
 ## Install as a service (systemd)
 
 ```sh
-tar xzf nothings-0.2.0-linux-x86_64.tar.gz
-cd nothings-0.2.0-linux-x86_64
+tar xzf nothings-0.3.0-linux-x86_64.tar.gz
+cd nothings-0.3.0-linux-x86_64
 sudo sh install.sh ./nothings        # install the node and the service
 sudo nothingsctl wallet new          # create a wallet (or: sudo nothingsctl wallet restore)
 sudo systemctl enable --now nothings # start it now and at every boot

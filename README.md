@@ -118,8 +118,8 @@ Download the files for your system from the [Releases](https://github.com/ailewa
 **Linux server:** see [docs/SERVER.md](docs/SERVER.md). In short:
 
 ```sh
-tar xzf nothings-0.2.0-linux-x86_64.tar.gz
-cd nothings-0.2.0-linux-x86_64
+tar xzf nothings-0.3.0-linux-x86_64.tar.gz
+cd nothings-0.3.0-linux-x86_64
 sudo sh install.sh ./nothings
 sudo nothingsctl wallet new
 sudo systemctl enable --now nothings

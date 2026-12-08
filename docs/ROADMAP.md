@@ -1,8 +1,8 @@
 # Status: what is done, what is left
 
-Version 0.2.0 is the first public release. The software works end to end (wallet, mining,
-network, desktop app), but the main network has **not launched** and the code has **not been
-audited**. This page says what is finished, what is left before launch, and how it was tested.
+Version 0.3.0 is the current release (0.2.0 was the first public one). The software works end
+to end (wallet, mining, network, desktop app), but the main network has **not launched** and the
+code has **not been audited**. This page says what is finished, what is left before launch, and how it was tested.
 
 ## Stages
 
@@ -18,7 +18,7 @@ audited**. This page says what is finished, what is left before launch, and how 
 | 8 | Independent security review | not started |
 | 8a | Public test network (`--testnet`): its own genesis, port 19100, `Ntst` addresses, difficulty a processor can mine | done; **needs volunteers** to run nodes |
 | 8b | Seed addresses from `contrib/seeds/*.txt`, added by pull request | done; the lists are **empty** until volunteers add nodes |
-| 9 | Launch: final genesis, frozen parameters, signed release files | not started (0.2.0 is published, unsigned, before launch); the rules are in [FAIR-LAUNCH.md](../FAIR-LAUNCH.md) |
+| 9 | Launch: final genesis, frozen parameters, signed release files | not started (0.2.0 and 0.3.0 are published, unsigned, before launch); the rules are in [FAIR-LAUNCH.md](../FAIR-LAUNCH.md) |
 
 The rule for every stage: no rule of the chain is merged without a test that fails without it.
 

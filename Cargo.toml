@@ -3,7 +3,7 @@ members = ["crates/gpu"]
 
 [package]
 name = "nothings_chain"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "A proof-of-work chain with hybrid post-quantum signatures: node, wallet, miner and desktop app"
 license = "MIT"

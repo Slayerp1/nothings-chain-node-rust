@@ -25,6 +25,8 @@ Invoke-Cargo @("build", "--release", "--bin", "nothings-core", "--bin", "nothing
 $win = Join-Path $stage "nothings-$version-windows-x86_64"
 New-Item -ItemType Directory -Force $win -ErrorAction Stop | Out-Null
 Copy-Item (Join-Path $repo "target\release\nothings-core.exe"), (Join-Path $repo "target\release\nothings.exe"), (Join-Path $repo "LICENSE"), (Join-Path $repo "README.md") $win -ErrorAction Stop
+# The fonts built into Nothings Core carry their own licences.
+Copy-Item (Join-Path $repo "assets\fonts\OFL-Geist.txt"), (Join-Path $repo "assets\fonts\LICENSE-lucide.txt") $win -ErrorAction Stop
 Compress-Archive -Path $win -DestinationPath (Join-Path $out "nothings-$version-windows-x86_64.zip") -ErrorAction Stop
 
 # Linux: the static node, with the service and its installer.

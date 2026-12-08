@@ -1,6 +1,10 @@
 # Changes
 
-## Unreleased
+## 0.3.0 (2026-12-09)
+
+Compatible with 0.2.0 on the network: same genesis, same chain folder, same wallet files.
+The control channel changed, so update `nothings` and the running node together (a 0.2.0
+`nothings status` cannot talk to a 0.3.0 node).
 
 Fixes from an internal security review of the chain rules, storage, mempool, wallet and the
 two programs (December 2026). The network code had only a partial look; an independent
@@ -92,6 +96,7 @@ New in the wallet and in Nothings Core:
 - The window draws its own title bar: drag the header to move it, double click to maximise,
   its own minimise, maximise and close buttons; the edges still resize the window.
 - Fixed: opening the Peers tab hung the whole app (the snapshot lock was taken twice).
+- The Windows archive carries the licences of the fonts built into Nothings Core.
 
 ## 0.2.0 (2026-12-08)
 
