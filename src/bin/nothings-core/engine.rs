@@ -1,0 +1,1195 @@
+//! Everything Nothings Core does apart from drawing: the data directory, the wallet files, the
+//! embedded node, a once-a-second snapshot of its state for the window, and mining control.
+//!
+//! The node and the miner are the same library code the `nothings` command line uses; this file
+//! only wires them to a window. The recovery phrase is read from its file only to sign a payment
+//! (or once, to derive the public key a shared address needs) and is wiped from memory
+//! afterwards; the node and the miner see only the public address.
+
+use crate::contracts::{self, Contract, ContractRow};
+use nothings_chain::address;
+use nothings_chain::address::AddressError;
+use nothings_chain::chain::UtxoEntry;
+use nothings_chain::genesis;
+use nothings_chain::hash::Hash256;
+use nothings_chain::mempool::{Mempool, MempoolConfig, MempoolError};
+use nothings_chain::miner::Miner;
+use nothings_chain::net::node::{Node, NodeConfig};
+use nothings_chain::params::{COIN, Params};
+use nothings_chain::pow::nonblock_work;
+use nothings_chain::pst::PstError;
+use nothings_chain::storage::PersistentChain;
+use nothings_chain::tx::TxError;
+use nothings_chain::tx::{OutPoint, Transaction};
+use nothings_chain::wallet::{Balance, MAX_ADDRESSES, Wallet, WalletError, balance_of};
+use std::collections::{HashSet, VecDeque};
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+// ───────────── network, directories, wallet files ─────────────
+
+pub struct Net {
+    pub name: &'static str,
+    pub params: Params,
+}
+
+pub fn network(regtest: bool) -> Net {
+    if regtest { Net { name: "regtest", params: Params::regtest() } } else { Net { name: "mainnet", params: Params::mainnet() } }
+}
+
+/// `%APPDATA%\Nothings` on Windows, `~/Library/Application Support/Nothings` on macOS,
+/// `~/.nothings` elsewhere (the same place the `nothings` command line uses on Mac and Linux).
+pub fn default_dir() -> PathBuf {
+    if cfg!(windows)
+        && let Some(a) = std::env::var_os("APPDATA")
+    {
+        return PathBuf::from(a).join("Nothings");
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    if cfg!(target_os = "macos") { home.join("Library/Application Support/Nothings") } else { home.join(".nothings") }
+}
+
+/// The file next to the default folder that remembers another data folder the owner chose.
+fn location_file() -> PathBuf {
+    default_dir().join("data-folder.txt")
+}
+
+/// The data folder chosen at the first start, if it is not the default one.
+pub fn chosen_dir() -> Option<PathBuf> {
+    let text = std::fs::read_to_string(location_file()).ok()?;
+    let path = PathBuf::from(text.trim());
+    (!text.trim().is_empty() && path.is_absolute()).then_some(path)
+}
+
+/// Remember `dir` as the data folder for the next starts (the default needs no note).
+pub fn remember_dir(dir: &Path) -> Result<(), String> {
+    if dir == default_dir() {
+        let _ = std::fs::remove_file(location_file());
+        return Ok(());
+    }
+    private_dir(&default_dir()).map_err(|e| format!("cannot create {}: {e}", default_dir().display()))?;
+    std::fs::write(location_file(), format!("{}\n", dir.display())).map_err(|e| format!("cannot write {}: {e}", location_file().display()))
+}
+
+/// Make sure the program can keep its data in `dir`: create it and write a test file there.
+pub fn check_dir(dir: &Path) -> Result<(), String> {
+    private_dir(dir).map_err(|e| e.to_string())?;
+    let probe = dir.join(".nothings-write-test");
+    std::fs::write(&probe, b"ok").map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(probe);
+    Ok(())
+}
+
+/// Bytes free for this user on the disk that holds `dir` (or would hold it once created).
+pub fn free_space(dir: &Path) -> Option<u64> {
+    let existing = dir.ancestors().find(|a| a.exists())?;
+    fs4::available_space(existing).ok()
+}
+
+/// Where to keep the data when the owner picked `picked` in a folder dialog: the folder itself
+/// if it is empty or already holds Nothings data, otherwise a `Nothings` folder inside it (so
+/// picking `D:\` does not spread files over the root of the disk).
+pub fn data_dir_in(picked: &Path) -> PathBuf {
+    let empty = std::fs::read_dir(picked).map(|mut d| d.next().is_none()).unwrap_or(true);
+    let ours = phrase_path(picked).exists() || picked.join("nothings-core.conf").exists() || picked.file_name().is_some_and(|n| n.eq_ignore_ascii_case("nothings"));
+    if empty || ours { picked.to_path_buf() } else { picked.join("Nothings") }
+}
+
+fn phrase_path(dir: &Path) -> PathBuf {
+    dir.join("wallet.phrase")
+}
+fn address_path(dir: &Path, net: &str) -> PathBuf {
+    dir.join(format!("address.{net}.txt"))
+}
+
+pub fn has_wallet(dir: &Path) -> bool {
+    phrase_path(dir).exists() && address_path(dir, "mainnet").exists()
+}
+
+#[cfg(unix)]
+pub(crate) fn private_file(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    f.write_all(content.as_bytes())
+}
+#[cfg(not(unix))]
+pub(crate) fn private_file(path: &Path, content: &str) -> std::io::Result<()> {
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    f.write_all(content.as_bytes())
+}
+
+#[cfg(unix)]
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+#[cfg(not(unix))]
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)
+}
+
+/// Store a wallet: the phrase file (never overwritten) and both public addresses.
+pub fn write_wallet(dir: &Path, w: &Wallet) -> Result<(), String> {
+    if phrase_path(dir).exists() {
+        return Err("a wallet already exists here; refusing to overwrite it".into());
+    }
+    private_dir(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let phrase = w.phrase();
+    private_file(&phrase_path(dir), &format!("{}\n", *phrase)).map_err(|e| format!("cannot write the phrase file: {e}"))?;
+    for regtest in [false, true] {
+        let n = network(regtest);
+        let path = address_path(dir, n.name);
+        let _ = std::fs::remove_file(&path);
+        private_file(&path, &format!("{}\n", w.address(&n.params))).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+pub fn load_wallet(dir: &Path) -> Result<Wallet, String> {
+    let text = zeroize::Zeroizing::new(std::fs::read_to_string(phrase_path(dir)).map_err(|e| format!("no wallet phrase file: {e}"))?);
+    Ok(Wallet::from_phrase(&text).map_err(|e| e.to_string())?.with_addresses(address_count(dir)))
+}
+
+/// All addresses in use, one per line, primary first: the same file `nothings wallet
+/// new-address` writes. Public data: the node watches them without the phrase.
+fn address_list_path(dir: &Path, net: &str) -> PathBuf {
+    dir.join(format!("addresses.{net}.txt"))
+}
+
+fn address_count(dir: &Path) -> u32 {
+    std::fs::read_to_string(address_list_path(dir, "mainnet")).map_or(1, |s| s.lines().filter(|l| !l.trim().is_empty()).count() as u32).max(1)
+}
+
+/// The locks of every address in use on `net`, primary first; just `primary` without a list.
+fn read_locks(dir: &Path, net: &Net, primary: Hash256) -> Vec<Hash256> {
+    let mut locks = vec![primary];
+    if let Ok(list) = std::fs::read_to_string(address_list_path(dir, net.name)) {
+        for l in list.lines().filter_map(|l| address::decode(&net.params, l.trim()).ok()) {
+            if !locks.contains(&l) {
+                locks.push(l);
+            }
+        }
+    }
+    locks
+}
+
+/// Record that addresses `0..count` are in use, on both networks.
+fn write_address_list(dir: &Path, w: &Wallet, count: u32) -> Result<(), String> {
+    let locks: Vec<Hash256> = (0..count).map(|i| w.lock_at(i)).collect();
+    for regtest in [false, true] {
+        let n = network(regtest);
+        let path = address_list_path(dir, n.name);
+        let text: String = locks.iter().map(|l| format!("{}\n", address::encode(&n.params, l))).collect();
+        let _ = std::fs::remove_file(&path);
+        private_file(&path, &text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+// ───────────── settings (nothings-core.conf, one `key=value` per line) ─────────────
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Cpu,
+    Gpu,
+    Both,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lang {
+    En,
+    Ru,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Theme {
+    /// Follow the operating system.
+    System,
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub theme: Theme,
+    pub mode: Mode,
+    pub threads: usize,
+    pub mine_on_start: bool,
+    /// Accept peers that dial us (as Bitcoin Core does by default).
+    pub incoming: bool,
+    /// Where to listen; empty = every interface on the network's usual port.
+    pub listen: String,
+    pub connect: Vec<String>,
+    pub lang: Lang,
+    /// Interface scale, 1.0 = 100 %.
+    pub zoom: f32,
+    /// Show the "Getting started" card on the Node tab.
+    pub show_intro: bool,
+}
+
+/// Interface scales offered in the settings.
+pub const ZOOMS: [f32; 5] = [0.9, 1.0, 1.1, 1.25, 1.5];
+
+impl Config {
+    pub fn default_threads() -> usize {
+        std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(2).max(1)
+    }
+
+    pub fn load(dir: &Path) -> Config {
+        let mut c = Config {
+            show_intro: true,
+            zoom: 1.0,
+            theme: Theme::System,
+            mode: Mode::Cpu,
+            threads: Self::default_threads(),
+            mine_on_start: false,
+            incoming: true,
+            listen: String::new(),
+            connect: Vec::new(),
+            lang: Lang::En,
+        };
+        let Ok(text) = std::fs::read_to_string(dir.join("nothings-core.conf")) else { return c };
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let v = v.trim();
+            match k.trim() {
+                "mode" => {
+                    c.mode = match v {
+                        "gpu" => Mode::Gpu,
+                        "both" => Mode::Both,
+                        _ => Mode::Cpu,
+                    }
+                }
+                "threads" => c.threads = v.parse().unwrap_or(c.threads).max(1),
+                "mine_on_start" => c.mine_on_start = v == "1",
+                "listen" => c.listen = v.to_string(),
+                "incoming" => c.incoming = v != "0",
+                "connect" if !v.is_empty() => c.connect.push(v.to_string()),
+                "lang" => c.lang = if v == "ru" { Lang::Ru } else { Lang::En },
+                "theme" => {
+                    c.theme = match v {
+                        "light" => Theme::Light,
+                        "dark" => Theme::Dark,
+                        _ => Theme::System,
+                    }
+                }
+                "intro" => c.show_intro = v != "0",
+                "zoom" => c.zoom = v.parse().ok().filter(|z| ZOOMS.contains(z)).unwrap_or(1.0),
+                _ => {}
+            }
+        }
+        c
+    }
+
+    pub fn save(&self, dir: &Path) {
+        let mut s = String::new();
+        s += &format!(
+            "mode={}\n",
+            match self.mode {
+                Mode::Cpu => "cpu",
+                Mode::Gpu => "gpu",
+                Mode::Both => "both",
+            }
+        );
+        s += &format!("threads={}\nmine_on_start={}\n", self.threads, u8::from(self.mine_on_start));
+        s += &format!(
+            "listen={}\nlang={}\ntheme={}\n",
+            self.listen,
+            if self.lang == Lang::Ru { "ru" } else { "en" },
+            match self.theme {
+                Theme::Light => "light",
+                Theme::Dark => "dark",
+                Theme::System => "system",
+            }
+        );
+        s += &format!("zoom={}\nintro={}\nincoming={}\n", self.zoom, u8::from(self.show_intro), u8::from(self.incoming));
+        for c in &self.connect {
+            s += &format!("connect={c}\n");
+        }
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(dir.join("nothings-core.conf"), s);
+    }
+}
+
+// ───────────── what the window shows ─────────────
+
+#[derive(Clone)]
+pub struct BlockRow {
+    pub height: u64,
+    pub hash: String,
+    pub time: u64,
+    pub txs: usize,
+    pub mine: bool,
+    /// What the coinbase paid.
+    pub reward: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LogKind {
+    /// A nonblock this miner found.
+    Found,
+    /// A nonblock from the network.
+    Block,
+    Peer,
+    Warn,
+    Info,
+}
+
+/// One line of the node's own journal, shown in the console.
+#[derive(Clone)]
+pub struct LogLine {
+    pub time: u64,
+    pub kind: LogKind,
+    pub text: String,
+    /// The same line in Russian.
+    pub ru: String,
+}
+
+/// One unspent output of this wallet.
+pub struct UtxoRow {
+    pub txid: String,
+    pub vout: u32,
+    pub value: u64,
+    /// Which of the wallet's addresses holds it (0 = primary).
+    pub address: usize,
+    pub height: u64,
+    pub confirmations: u64,
+    pub coinbase: bool,
+    /// A mined output that cannot be spent yet.
+    pub maturing: bool,
+    /// A waiting transaction already spends it.
+    pub reserved: bool,
+}
+
+/// One address of this wallet and what it holds.
+pub struct AddrRow {
+    pub address: String,
+    pub spendable: u64,
+    pub immature: u64,
+    pub coins: usize,
+}
+
+pub struct ActRow {
+    pub kind: &'static str, // mined | received | sent | self
+    pub amount: u64,
+    pub counterparty: String,
+    pub memo: String,
+    pub height: Option<u64>,
+    pub time: Option<u64>,
+    pub confirmations: u64,
+    pub txid: String,
+}
+
+#[derive(Default)]
+pub struct Snapshot {
+    pub height: u64,
+    pub tip: String,
+    pub peers: Vec<(SocketAddr, u64, bool)>,
+    pub best_peer_height: u64,
+    pub mempool: usize,
+    pub spendable: u64,
+    pub immature: u64,
+    pub fee_rate: u64,
+    pub blocks: Vec<BlockRow>,
+    pub activity: Vec<ActRow>,
+    pub utxos: Vec<UtxoRow>,
+    pub addresses: Vec<AddrRow>,
+    pub mining: bool,
+    pub mining_busy: bool,
+    pub hashrate: f64,
+    pub found: u64,
+    pub stale: u64,
+    pub eta_secs: Option<f64>,
+    pub history: VecDeque<f32>,
+    /// Waiting transactions, one sample a second.
+    pub mempool_history: VecDeque<f32>,
+    /// Seconds between the newest nonblocks, oldest first.
+    pub gaps: Vec<f32>,
+    /// Network difficulty of the next nonblock (1 = the easiest mainnet target).
+    pub difficulty: f64,
+    /// Newest last.
+    pub log: Vec<LogLine>,
+    pub fatal: Option<String>,
+    pub contracts: Vec<ContractRow>,
+    /// Of the last 100 nonblocks, how many vote for a rule change this version does not know.
+    pub unknown_votes: u64,
+}
+
+const LOG_LINES: usize = 500;
+
+/// Points kept in the hashrate chart (one per second); the window draws that many.
+pub const HISTORY: usize = 120;
+const ACTIVITY_BLOCKS: u64 = 150;
+
+/// The first 8 bytes of a nonblock hash, most significant first, as the explorer and the
+/// `nothings` command show it.
+fn hex8(b: &[u8]) -> String {
+    b.iter().rev().take(8).map(|x| format!("{x:02x}")).collect()
+}
+
+fn work_f64(bits: u32) -> f64 {
+    nonblock_work(bits).to_u64_digits().iter().rev().fold(0.0, |a, d| a * 18_446_744_073_709_551_616.0 + *d as f64)
+}
+
+/// Units -> "12.5" (up to 8 decimals, no trailing zeros).
+pub fn coins(units: u64) -> String {
+    let (w, f) = (units / COIN, units % COIN);
+    if f == 0 { w.to_string() } else { format!("{w}.{f:08}").trim_end_matches('0').to_string() }
+}
+
+/// "1.5" -> 150_000_000 units; at most 8 decimals, no signs, no exponents.
+pub fn parse_amount(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
+    if whole.is_empty() && frac.is_empty() || frac.len() > 8 || !whole.bytes().chain(frac.bytes()).all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let w: u64 = if whole.is_empty() { 0 } else { whole.parse().ok()? };
+    let f: u64 = format!("{frac:0<8}").parse().ok()?;
+    w.checked_mul(COIN)?.checked_add(f)
+}
+
+pub fn rate_text(h: f64) -> String {
+    const U: [&str; 5] = ["H/s", "kH/s", "MH/s", "GH/s", "TH/s"];
+    let (mut v, mut i) = (h, 0);
+    while v >= 1000.0 && i < U.len() - 1 {
+        v /= 1000.0;
+        i += 1;
+    }
+    format!("{v:.2} {}", U[i])
+}
+
+/// Unix seconds -> "2026-12-02 00:56" (UTC).
+pub fn time_text(t: u64) -> String {
+    let days = (t / 86_400) as i64;
+    let secs = t % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", secs / 3600, secs % 3600 / 60)
+}
+
+// ───────────── the running node ─────────────
+
+pub struct Core {
+    /// Where peers can dial us, if we accept them.
+    pub listen: Option<SocketAddr>,
+    /// Why accepting peers was asked for but is not possible (the port is taken, say).
+    pub listen_error: Option<String>,
+    pub node: Arc<Node>,
+    pub net: Arc<Net>,
+    pub lock: Hash256,
+    /// Every address in use, primary first; grows when the owner makes a new one.
+    locks: Arc<Mutex<Vec<Hash256>>>,
+    pub dir: PathBuf,
+    pub snap: Arc<Mutex<Snapshot>>,
+    miner: Arc<Mutex<Option<Miner>>>,
+    busy: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    refresher: Option<JoinHandle<()>>,
+    /// Unix time the node was started, for the uptime.
+    pub started: u64,
+    /// Public key of address #0, derived the first time a contract needs it.
+    pub(crate) my_key: Arc<Mutex<Option<Vec<u8>>>>,
+    pub(crate) contracts: Arc<Mutex<Vec<Contract>>>,
+    /// Bumped when the contract list changes, so the snapshot is redone at once.
+    contracts_rev: Arc<AtomicU64>,
+}
+
+/// A payment ready for review.
+/// Rename the chain folder of a network to `<network>.old-<unix time>` so the node can start a
+/// new one. Nothing is deleted; the wallet files sit outside this folder and stay.
+pub fn set_aside_chain(dir: &Path, regtest: bool) -> Result<(), String> {
+    let name = network(regtest).name;
+    let (from, to) = (dir.join(name), dir.join(format!("{name}.old-{}", now())));
+    std::fs::rename(&from, &to).map_err(|e| format!("cannot rename {} to {}: {e}", from.display(), to.display()))
+}
+
+pub struct Quote {
+    pub tx: Transaction,
+    pub fee: u64,
+}
+
+/// The port nodes listen on by default.
+pub fn default_port(regtest: bool) -> u16 {
+    if regtest { 19000 } else { 9000 }
+}
+
+impl Core {
+    pub fn start(dir: &Path, regtest: bool, cfg: &Config, repaint: impl Fn() + Send + 'static) -> Result<Core, String> {
+        let net = Arc::new(network(regtest));
+        let address = std::fs::read_to_string(address_path(dir, net.name)).map_err(|_| "no wallet address file".to_string())?.trim().to_string();
+        let lock = address::decode(&net.params, &address).map_err(|e| format!("bad address file: {e}"))?;
+        let data = dir.join(net.name);
+        private_dir(&data).map_err(|e| format!("cannot create {}: {e}", data.display()))?;
+        let genesis = if regtest {
+            let mut g = genesis::build(&net.params, 1_700_000_000, b"regtest", 0);
+            assert!(g.mine());
+            g
+        } else {
+            genesis::mainnet()
+        };
+        let chain = PersistentChain::open(net.params.clone(), &data, &genesis, now()).map_err(|e| format!("cannot open the chain database in {}: {e}", data.display()))?;
+        let pool = Mempool::new(MempoolConfig::for_params(&net.params));
+        let (listen, listen_error) = if cfg.incoming {
+            let addr = match cfg.listen.trim() {
+                "" => SocketAddr::from(([0, 0, 0, 0], default_port(regtest))),
+                s => s.parse::<SocketAddr>().map_err(|_| format!("listen address '{s}' must look like 0.0.0.0:9000"))?,
+            };
+            // Another program (a second node, say) may hold the port: then run without
+            // accepting peers rather than not at all, and say why.
+            match std::net::TcpListener::bind(addr) {
+                Ok(probe) => {
+                    drop(probe);
+                    (Some(addr), None)
+                }
+                Err(e) => (None, Some(format!("{addr}: {e}"))),
+            }
+        } else {
+            (None, None)
+        };
+        let connect: Vec<SocketAddr> = cfg.connect.iter().filter_map(|s| s.trim().parse().ok()).collect();
+        let mut node_cfg = NodeConfig { listen, connect, peers_file: Some(data.join("peers.dat")), ..NodeConfig::default() };
+        if regtest {
+            node_cfg = node_cfg.for_test_network();
+        }
+        let node = Arc::new(Node::start(node_cfg, chain, pool).map_err(|e| format!("cannot start the node: {e}"))?);
+
+        let locks = Arc::new(Mutex::new(read_locks(dir, &net, lock)));
+        let contracts = Arc::new(Mutex::new(contracts::load(dir, net.name)));
+        let (my_key, contracts_rev) = (Arc::new(Mutex::new(None)), Arc::new(AtomicU64::new(0)));
+        let snap = Arc::new(Mutex::new(Snapshot::default()));
+        let miner: Arc<Mutex<Option<Miner>>> = Arc::new(Mutex::new(None));
+        let busy = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let refresher = {
+            let watch = Watch {
+                node: node.clone(),
+                net: net.clone(),
+                locks: locks.clone(),
+                contracts: contracts.clone(),
+                contracts_rev: contracts_rev.clone(),
+                my_key: my_key.clone(),
+                dir: dir.to_path_buf(),
+            };
+            let (snap, miner, busy, stop) = (snap.clone(), miner.clone(), busy.clone(), stop.clone());
+            thread::spawn(move || refresh_loop(watch, snap, miner, busy, stop, repaint))
+        };
+        Ok(Core { listen, listen_error, node, net, lock, locks, dir: dir.to_path_buf(), snap, miner, busy, stop, refresher: Some(refresher), started: now(), my_key, contracts, contracts_rev })
+    }
+
+    pub fn is_mining(&self) -> bool {
+        self.miner.lock().unwrap().is_some()
+    }
+
+    /// Start mining in the background (the GPU takes a second or two to initialise).
+    pub fn start_mining(&self, mode: Mode, threads: usize) {
+        if self.busy.swap(true, Ordering::SeqCst) || self.is_mining() {
+            self.busy.store(false, Ordering::SeqCst);
+            return;
+        }
+        let (node, lock, miner, busy) = (self.node.clone(), self.lock, self.miner.clone(), self.busy.clone());
+        thread::spawn(move || {
+            let (cpu, gpu) = match mode {
+                Mode::Cpu => (threads.max(1), false),
+                Mode::Gpu => (0, true),
+                Mode::Both => (threads.max(1), true),
+            };
+            let m = Miner::start_with(node, lock, cpu, gpu, b"nothings", Arc::new(now));
+            *miner.lock().unwrap() = Some(m);
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    pub fn stop_mining(&self) {
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let taken = self.miner.lock().unwrap().take();
+        let busy = self.busy.clone();
+        thread::spawn(move || {
+            if let Some(m) = taken {
+                m.stop();
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    pub(crate) fn locks(&self) -> Vec<Hash256> {
+        self.locks.lock().unwrap().clone()
+    }
+
+    pub(crate) fn contracts_changed(&self) {
+        self.contracts_rev.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Every address in use on this network, primary first.
+    pub fn addresses(&self) -> Vec<String> {
+        self.locks.lock().unwrap().iter().map(|l| address::encode(&self.net.params, l)).collect()
+    }
+
+    /// Hand out the next address of the wallet and start watching it.
+    pub fn new_address(&self) -> Result<String, CoreError> {
+        let wallet = load_wallet(&self.dir).map_err(CoreError::Io)?;
+        let count = address_count(&self.dir);
+        if count >= MAX_ADDRESSES {
+            return Err(CoreError::TooManyAddresses);
+        }
+        write_address_list(&self.dir, &wallet, count + 1).map_err(CoreError::Io)?;
+        *self.locks.lock().unwrap() = read_locks(&self.dir, &self.net, self.lock);
+        Ok(wallet.address_at(&self.net.params, count))
+    }
+
+    /// Look for coins on the first `range` addresses of the wallet (after a restore, addresses
+    /// made earlier are not known yet) and keep every one up to the highest that holds any.
+    /// Returns the outputs found and the addresses now in use.
+    pub fn rescan(&self, range: u32) -> Result<(usize, u32), CoreError> {
+        let wallet = load_wallet(&self.dir).map_err(CoreError::Io)?;
+        let locks: Vec<Hash256> = (0..range.clamp(1, MAX_ADDRESSES)).map(|i| wallet.lock_at(i)).collect();
+        let found = self.node.with_chain(|pc| pc.chain().utxos_for(&locks)).map_err(|e| CoreError::Io(e.to_string()))?;
+        let highest = found.iter().filter_map(|(_, e)| locks.iter().position(|l| *l == e.out.lock)).max().unwrap_or(0) as u32;
+        let count = (highest + 1).max(address_count(&self.dir));
+        write_address_list(&self.dir, &wallet, count).map_err(CoreError::Io)?;
+        *self.locks.lock().unwrap() = read_locks(&self.dir, &self.net, self.lock);
+        Ok((found.len(), count))
+    }
+
+    /// Build and sign a payment at the network's current fee rate (nothing is sent yet).
+    pub fn prepare_send(&self, to: &str, amount: &str, memo: &str) -> Result<Quote, CoreError> {
+        let to = address::decode(&self.net.params, to.trim()).map_err(CoreError::Address)?;
+        let amount = parse_amount(amount).ok_or(CoreError::Amount)?;
+        let wallet = load_wallet(&self.dir).map_err(CoreError::Io)?; // the phrase is in memory only inside this function
+        let locks = self.locks.lock().unwrap().clone();
+        let (utxos, height) = (my_utxos(&self.node, &locks), self.node.with_chain(|pc| pc.chain().height()));
+        let (rate, dust) = (self.node.with_mempool(|m| m.estimate_fee_rate(1)), MempoolConfig::for_params(&self.net.params).dust_limit);
+        let reserved = reserved(&self.node, &utxos);
+        let (tx, fee) = wallet.build_send(&self.net.params, &utxos, &reserved, height + 1, to, amount, rate, dust, memo.as_bytes()).map_err(CoreError::Wallet)?;
+        Ok(Quote { tx, fee })
+    }
+
+    pub fn submit(&self, tx: Transaction) -> Result<String, CoreError> {
+        let acc = self.node.submit_tx(tx).map_err(CoreError::Refused)?;
+        Ok(acc.txid.iter().map(|x| format!("{x:02x}")).collect())
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.refresher.take() {
+            let _ = h.join();
+        }
+        if let Some(m) = self.miner.lock().unwrap().take() {
+            m.stop();
+        }
+        self.node.shutdown();
+    }
+}
+
+pub(crate) fn my_utxos(node: &Node, locks: &[Hash256]) -> Vec<(OutPoint, UtxoEntry)> {
+    node.with_chain(|pc| pc.chain().utxos_for(locks).unwrap_or_default())
+}
+
+/// Why a wallet action failed, in words for the owner in either language.
+#[derive(Debug)]
+pub enum CoreError {
+    Address(AddressError),
+    Amount,
+    Wallet(WalletError),
+    Refused(MempoolError),
+    TooManyAddresses,
+    /// Something about a contract, in both languages.
+    Contract(&'static str, &'static str),
+    Pst(PstError),
+    Io(String),
+}
+
+impl CoreError {
+    pub fn text(&self, lang: Lang) -> String {
+        let ru = lang == Lang::Ru;
+        let pick = |en: &str, r: &str| if ru { r.to_string() } else { en.to_string() };
+        match self {
+            CoreError::Address(AddressError::Invalid) => {
+                pick("Address: not a valid address (bad characters, length or checksum).", "Адрес: неверный адрес (лишние символы, не та длина или контрольная сумма).")
+            }
+            CoreError::Address(AddressError::WrongNetwork) => pick("Address: it belongs to another network.", "Адрес: он из другой сети."),
+            CoreError::Amount => pick("Amount: write a number like 1.5 (up to 8 decimals).", "Сумма: введите число вида 1.5 (до 8 знаков после точки)."),
+            CoreError::Wallet(e) => match e {
+                WalletError::BadPhrase => pick("Not a valid 24-word recovery phrase.", "Это не корректная фраза из 24 слов."),
+                WalletError::ZeroAmount => pick("Nothing to send: the amount is zero.", "Нечего отправлять: сумма равна нулю."),
+                WalletError::MemoTooLong => pick("The note is too long.", "Заметка слишком длинная."),
+                WalletError::Insufficient { have, need } => {
+                    if ru {
+                        format!("Не хватает монет: доступно {} NTH, нужно {} NTH с комиссией.", coins(*have), coins(*need))
+                    } else {
+                        format!("Not enough spendable coins: {} NTH available, {} NTH needed with the fee.", coins(*have), coins(*need))
+                    }
+                }
+                WalletError::TooLarge => pick("The transaction would be too large; send in smaller parts.", "Транзакция получится слишком большой; отправьте частями."),
+                WalletError::Dust(d) => {
+                    if ru {
+                        format!("Сумма меньше минимальной ({} NTH).", coins(*d))
+                    } else {
+                        format!("The amount is below the minimum ({} NTH).", coins(*d))
+                    }
+                }
+                WalletError::NoSuchBranch => pick("This way of spending is not part of the address.", "Такого способа траты у адреса нет."),
+                WalletError::WrongSecret => pick("The secret is missing or does not match.", "Секрет не указан или не подходит."),
+            },
+            CoreError::Refused(e) => {
+                let why = match e {
+                    MempoolError::AlreadyKnown => pick("it is already waiting in the pool", "она уже ждёт в пуле"),
+                    MempoolError::MissingInput | MempoolError::Conflict(_) => {
+                        pick("a coin it spends is already spent; wait for the previous payment to confirm", "монета уже потрачена; дождитесь подтверждения прошлого платежа")
+                    }
+                    MempoolError::Immature => pick("a mined coin is not mature yet", "намайненная монета ещё не созрела"),
+                    MempoolError::FeeTooLow { .. } | MempoolError::MempoolFull => pick("the fee is too low", "слишком низкая комиссия"),
+                    MempoolError::Dust => pick("an output is below the minimum", "выход меньше минимальной суммы"),
+                    MempoolError::TooLarge | MempoolError::Tx(TxError::TxTooLarge) => pick("it is too large", "она слишком большая"),
+                    MempoolError::MemoTooLarge | MempoolError::Tx(TxError::MemoTooLarge) => pick("the note is too long", "заметка слишком длинная"),
+                    MempoolError::TimeLocked | MempoolError::NotFinal => pick("the coins are still time-locked", "монеты ещё заблокированы по времени"),
+                    MempoolError::BadPreimage => pick("the secret does not match", "секрет не подходит"),
+                    other => {
+                        if ru {
+                            format!("ошибка проверки ({other})")
+                        } else {
+                            other.to_string()
+                        }
+                    }
+                };
+                if ru { format!("Сеть не приняла транзакцию: {why}.") } else { format!("The network refused it: {why}.") }
+            }
+            CoreError::Contract(en, r) => {
+                // Sentence case and a full stop, like every other message.
+                let t = pick(en, r);
+                let mut c = t.chars();
+                let first = c.next().map(|f| f.to_uppercase().collect::<String>()).unwrap_or_default();
+                let rest: String = c.collect();
+                if rest.ends_with(['.', ')']) { format!("{first}{rest}") } else { format!("{first}{rest}.") }
+            }
+            CoreError::Pst(e) => match e {
+                PstError::Unreadable => {
+                    pick("Not a payment for signing, or damaged in copying: copy the whole text again.", "Это не платёж для подписи, или он повреждён при копировании: скопируйте весь текст заново.")
+                }
+                PstError::Different => pick("These are copies of two different payments.", "Это копии двух разных платежей."),
+                PstError::BadSignature => pick("A signature in it is invalid: do not use this copy.", "Подпись в нём неверна: не используйте эту копию."),
+                PstError::Incomplete(n) => {
+                    if ru {
+                        format!("Не хватает подписей: {n}.")
+                    } else {
+                        format!("Signatures still missing: {n}.")
+                    }
+                }
+                PstError::Invalid(why) => {
+                    if ru {
+                        format!("Платёж неверен: {why}.")
+                    } else {
+                        format!("The payment is invalid: {why}.")
+                    }
+                }
+            },
+            CoreError::TooManyAddresses => pick("This wallet already uses the largest number of addresses.", "У кошелька уже максимальное число адресов."),
+            CoreError::Io(e) => e.clone(),
+        }
+    }
+}
+
+pub(crate) fn reserved(node: &Node, utxos: &[(OutPoint, UtxoEntry)]) -> HashSet<OutPoint> {
+    node.with_mempool(|m| utxos.iter().filter(|(op, _)| m.spender_of(op).is_some()).map(|(op, _)| *op).collect())
+}
+
+/// How a transaction looks from this wallet: mined, received, sent, or none of the three.
+fn classify(net: &Net, mine: &HashSet<Hash256>, tx: &Transaction) -> Option<ActRow> {
+    let mine_out: u64 = tx.outputs.iter().filter(|o| mine.contains(&o.lock)).map(|o| o.value).sum();
+    let memo = String::from_utf8(tx.memo.clone()).ok().filter(|m| !m.is_empty() && m.chars().all(|c| !c.is_control())).unwrap_or_default();
+    let txid: String = tx.txid().iter().map(|x| format!("{x:02x}")).collect();
+    let row = |kind, amount, counterparty: String| ActRow { kind, amount, counterparty, memo: memo.clone(), height: None, time: None, confirmations: 0, txid: txid.clone() };
+    if tx.is_coinbase() {
+        return (mine_out > 0).then(|| row("mined", mine_out, String::new()));
+    }
+    let from_me = tx.inputs.iter().any(|i| i.claimed_lock().is_some_and(|l| mine.contains(&l)));
+    if from_me {
+        let others: Vec<_> = tx.outputs.iter().filter(|o| !mine.contains(&o.lock)).collect();
+        let sent: u64 = others.iter().map(|o| o.value).sum();
+        let to = others.first().map(|o| address::encode(&net.params, &o.lock)).unwrap_or_default();
+        Some(if others.is_empty() { row("self", 0, String::new()) } else { row("sent", sent, to) })
+    } else if mine_out > 0 {
+        Some(row("received", mine_out, String::new()))
+    } else {
+        None
+    }
+}
+
+/// The wallet's view of the chain, rebuilt when the tip, the pool or the address list changes.
+struct WalletCache {
+    tip: Hash256,
+    pool: usize,
+    addresses: usize,
+    balance: Balance,
+    activity: Vec<ActRow>,
+    utxos: Vec<UtxoRow>,
+    by_address: Vec<AddrRow>,
+    contracts_rev: u64,
+    key_known: bool,
+    contracts: Vec<ContractRow>,
+    unknown_votes: u64,
+}
+
+/// What the refresh thread looks at.
+struct Watch {
+    node: Arc<Node>,
+    net: Arc<Net>,
+    locks: Arc<Mutex<Vec<Hash256>>>,
+    contracts: Arc<Mutex<Vec<Contract>>>,
+    contracts_rev: Arc<AtomicU64>,
+    my_key: Arc<Mutex<Option<Vec<u8>>>>,
+    dir: PathBuf,
+}
+
+/// Rows for the contracts, after picking up any hash-lock secret revealed in the pool or the
+/// recent chain (the other side of a swap claimed its coins: the same secret claims ours).
+fn contract_rows(w: &Watch, height: u64) -> Vec<ContractRow> {
+    let node = &w.node;
+    let mut list = w.contracts.lock().unwrap().clone();
+    if list.is_empty() {
+        return Vec::new();
+    }
+    if list.iter().any(|c| c.hashlock().is_some() && c.secret.is_none()) {
+        let mut txs: Vec<Transaction> = node.with_mempool(|m| m.txids().iter().filter_map(|id| m.get(id)).map(|t| Transaction::clone(&t)).collect());
+        node.with_chain(|pc| {
+            let c = pc.chain();
+            for h in height.saturating_sub(ACTIVITY_BLOCKS)..=height {
+                if let Some(nb) = c.hash_at(h).and_then(|hash| c.nonblock(&hash)) {
+                    txs.extend(nb.txs.iter().skip(1).cloned());
+                }
+            }
+        });
+        let found = contracts::revealed(&txs);
+        if !found.is_empty() {
+            let mut stored = w.contracts.lock().unwrap();
+            let mut changed = false;
+            for c in stored.iter_mut().filter(|c| c.secret.is_none()) {
+                if let Some(s) = c.hashlock().and_then(|h| found.get(&h)) {
+                    c.secret = Some(*s);
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = contracts::save(&w.dir, w.net.name, &stored);
+                list = stored.clone();
+            }
+        }
+    }
+    let clocks: Vec<Hash256> = list.iter().map(|c| c.policy.lock()).collect();
+    let u = my_utxos(node, &clocks);
+    let held = reserved(node, &u);
+    let mtp = node.with_chain(|pc| pc.chain().median_time_past(&pc.chain().tip_hash()).unwrap_or(0));
+    let key = w.my_key.lock().unwrap().clone();
+    contracts::rows(&list, &w.net, key.as_deref(), &u, &held, height + 1, mtp)
+}
+
+fn refresh_loop(w: Watch, snap: Arc<Mutex<Snapshot>>, miner: Arc<Mutex<Option<Miner>>>, busy: Arc<AtomicBool>, stop: Arc<AtomicBool>, repaint: impl Fn()) {
+    let (node, net, locks) = (w.node.clone(), w.net.clone(), w.locks.clone());
+    let mut cache: Option<WalletCache> = None;
+    let mut blocks: Vec<BlockRow> = Vec::new();
+    let mut blocks_tip: Option<Hash256> = None;
+    let mut history: VecDeque<f32> = VecDeque::new();
+    let mut mempool_history: VecDeque<f32> = VecDeque::new();
+    let mut last: Option<(u64, Instant)> = None;
+    let mut log: VecDeque<LogLine> = VecDeque::new();
+    let mut seen_height: Option<u64> = None;
+    let mut seen_peers: HashSet<SocketAddr> = HashSet::new();
+    let (mut was_mining, mut seen_stale, mut was_fatal) = (false, 0u64, false);
+    let write = |log: &mut VecDeque<LogLine>, kind, text: String, ru: String| {
+        log.push_back(LogLine { time: now(), kind, text, ru });
+        while log.len() > LOG_LINES {
+            log.pop_front();
+        }
+    };
+    while !stop.load(Ordering::Relaxed) {
+        let (tip, height, bits) = node.with_chain(|pc| {
+            let c = pc.chain();
+            (c.tip_hash(), c.height(), c.next_bits(&c.tip_hash()).unwrap_or(0))
+        });
+        let pool = node.with_mempool(|m| m.len());
+        let my_locks = locks.lock().unwrap().clone();
+        let lock = my_locks[0];
+        let mine: HashSet<Hash256> = my_locks.iter().copied().collect();
+
+        // The UTXO scan and the activity list are linear: redo them only when the tip, the pool
+        // or the address list changed.
+        let rev = w.contracts_rev.load(Ordering::SeqCst);
+        let key_known = w.my_key.lock().unwrap().is_some();
+        let stale = !matches!(&cache, Some(c) if c.tip == tip && c.pool == pool && c.addresses == my_locks.len() && c.contracts_rev == rev && c.key_known == key_known);
+        if stale {
+            let u = my_utxos(&node, &my_locks);
+            let held = reserved(&node, &u);
+            let maturity = net.params.coinbase_maturity;
+            let b = balance_of(&my_locks, &u, &held, height + 1, maturity);
+            let mut utxo_rows: Vec<UtxoRow> = u
+                .iter()
+                .map(|(op, e)| UtxoRow {
+                    txid: op.txid.iter().map(|x| format!("{x:02x}")).collect(),
+                    vout: op.vout,
+                    value: e.out.value,
+                    address: my_locks.iter().position(|l| *l == e.out.lock).unwrap_or(0),
+                    height: e.height,
+                    confirmations: (height + 1).saturating_sub(e.height),
+                    coinbase: e.coinbase,
+                    maturing: e.coinbase && (height + 1).saturating_sub(e.height) < maturity,
+                    reserved: held.contains(op),
+                })
+                .collect();
+            utxo_rows.sort_by(|a, b| b.height.cmp(&a.height).then(b.value.cmp(&a.value)));
+            let addr_rows: Vec<AddrRow> = my_locks
+                .iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    let mine_rows = utxo_rows.iter().filter(|r| r.address == i);
+                    let (mut spendable, mut immature, mut n) = (0u64, 0u64, 0usize);
+                    for r in mine_rows {
+                        n += 1;
+                        if r.maturing {
+                            immature += r.value;
+                        } else if !r.reserved {
+                            spendable += r.value;
+                        }
+                    }
+                    AddrRow { address: address::encode(&net.params, l), spendable, immature, coins: n }
+                })
+                .collect();
+            let mut rows: Vec<ActRow> = Vec::new();
+            let pending: Vec<ActRow> = node.with_mempool(|m| m.txids().iter().filter_map(|id| m.get(id)).filter_map(|tx| classify(&net, &mine, &tx)).collect());
+            rows.extend(pending);
+            node.with_chain(|pc| {
+                let c = pc.chain();
+                for h in (height.saturating_sub(ACTIVITY_BLOCKS)..=height).rev() {
+                    let Some(nb) = c.hash_at(h).and_then(|hash| c.nonblock(&hash)) else { continue };
+                    for tx in &nb.txs {
+                        if let Some(mut r) = classify(&net, &mine, tx) {
+                            r.height = Some(h);
+                            r.time = Some(nb.header.time);
+                            r.confirmations = height - h + 1;
+                            rows.push(r);
+                        }
+                    }
+                    if rows.len() >= 60 {
+                        break;
+                    }
+                }
+            });
+            let contracts = contract_rows(&w, height);
+            let unknown_votes = node.with_chain(|pc| pc.chain().unknown_votes(100));
+            cache = Some(WalletCache {
+                tip,
+                pool,
+                addresses: my_locks.len(),
+                balance: b,
+                activity: rows,
+                utxos: utxo_rows,
+                by_address: addr_rows,
+                contracts_rev: rev,
+                key_known,
+                contracts,
+                unknown_votes,
+            });
+        }
+        if blocks_tip != Some(tip) {
+            blocks = node.with_chain(|pc| {
+                let c = pc.chain();
+                (0..=height.min(24))
+                    .filter_map(|i| {
+                        let h = height - i;
+                        let hash = c.hash_at(h)?;
+                        let nb = c.nonblock(&hash)?;
+                        Some(BlockRow {
+                            height: h,
+                            hash: hex8(&hash),
+                            time: nb.header.time,
+                            txs: nb.txs.len(),
+                            mine: nb.txs[0].outputs.iter().any(|o| o.lock == lock),
+                            reward: nb.txs[0].outputs.iter().map(|o| o.value).sum(),
+                        })
+                    })
+                    .collect()
+            });
+            blocks_tip = Some(tip);
+        }
+
+        // Mining numbers.
+        let (mut mining, mut rate, mut found, mut stale_n) = (false, 0.0, 0, 0);
+        if let Some(m) = miner.lock().unwrap().as_ref() {
+            mining = true;
+            let hashes = m.stats.hashes.load(Ordering::Relaxed);
+            let t = Instant::now();
+            if let Some((h0, t0)) = last {
+                let dt = t.duration_since(t0).as_secs_f64();
+                if dt > 0.0 {
+                    rate = hashes.saturating_sub(h0) as f64 / dt;
+                }
+            }
+            last = Some((hashes, t));
+            found = m.stats.found.load(Ordering::Relaxed);
+            stale_n = m.stats.stale.load(Ordering::Relaxed);
+        } else {
+            last = None;
+        }
+        history.push_back(rate as f32);
+        mempool_history.push_back(pool as f32);
+        while history.len() > HISTORY {
+            history.pop_front();
+        }
+        while mempool_history.len() > HISTORY {
+            mempool_history.pop_front();
+        }
+
+        // The journal: what changed since the last look.
+        let peers = node.peers();
+        match seen_height {
+            None => write(&mut log, LogKind::Info, format!("chain opened at height {height}"), format!("цепочка открыта на высоте {height}")),
+            Some(before) if height > before => {
+                for b in blocks.iter().filter(|b| b.height > before).rev().take(5) {
+                    let (kind, who, ru) = if b.mine { (LogKind::Found, "found", "найден") } else { (LogKind::Block, "block", "блок") };
+                    write(&mut log, kind, format!("{who} {} · {} txs · {} NTH", b.height, b.txs, coins(b.reward)), format!("{ru} {} · {} тр. · {} NTH", b.height, b.txs, coins(b.reward)));
+                }
+            }
+            Some(before) if height < before => write(&mut log, LogKind::Warn, format!("reorganised back to height {height}"), format!("реорганизация: откат до высоты {height}")),
+            _ => {}
+        }
+        seen_height = Some(height);
+        let now_peers: HashSet<SocketAddr> = peers.iter().map(|p| p.0).collect();
+        for p in peers.iter().filter(|p| !seen_peers.contains(&p.0)) {
+            write(
+                &mut log,
+                LogKind::Peer,
+                format!("peer {} {} · height {}", p.0, if p.2 { "connected to us" } else { "connected" }, p.1),
+                format!("пир {} {} · высота {}", p.0, if p.2 { "подключился к нам" } else { "подключён" }, p.1),
+            );
+        }
+        for gone in seen_peers.difference(&now_peers) {
+            write(&mut log, LogKind::Peer, format!("peer {gone} left"), format!("пир {gone} отключился"));
+        }
+        seen_peers = now_peers;
+        if mining != was_mining {
+            let (en, ru) = if mining { ("mining started", "майнинг запущен") } else { ("mining stopped", "майнинг остановлен") };
+            write(&mut log, LogKind::Info, en.into(), ru.into());
+            was_mining = mining;
+            seen_stale = stale_n;
+        }
+        if stale_n > seen_stale {
+            write(&mut log, LogKind::Warn, "stale: another node found that nonblock first".into(), "опоздали: другой узел нашёл этот блок раньше".into());
+            seen_stale = stale_n;
+        }
+        let fatal = node.fatal_error();
+        if let (Some(e), false) = (&fatal, was_fatal) {
+            write(&mut log, LogKind::Warn, format!("node stopped: {e}"), format!("узел остановлен: {e}"));
+            was_fatal = true;
+        }
+        let WalletCache { balance: bal, activity: rows, utxos: utxo_rows, by_address: addr_rows, contracts, unknown_votes, .. } = cache.as_ref().expect("cache filled above");
+        let s = Snapshot {
+            height,
+            tip: hex8(&tip),
+            best_peer_height: peers.iter().map(|p| p.1).max().unwrap_or(0),
+            peers,
+            mempool: pool,
+            spendable: bal.spendable,
+            immature: bal.immature,
+            fee_rate: node.with_mempool(|m| m.estimate_fee_rate(1)),
+            blocks: blocks.clone(),
+            activity: rows
+                .iter()
+                .map(|r| ActRow {
+                    kind: r.kind,
+                    amount: r.amount,
+                    counterparty: r.counterparty.clone(),
+                    memo: r.memo.clone(),
+                    height: r.height,
+                    time: r.time,
+                    confirmations: r.confirmations,
+                    txid: r.txid.clone(),
+                })
+                .collect(),
+            utxos: utxo_rows.iter().map(|r| UtxoRow { txid: r.txid.clone(), ..*r }).collect(),
+            addresses: addr_rows.iter().map(|r| AddrRow { address: r.address.clone(), ..*r }).collect(),
+            mining,
+            mining_busy: busy.load(Ordering::Relaxed),
+            hashrate: rate,
+            found,
+            stale: stale_n,
+            eta_secs: (mining && rate > 1.0 && bits != 0).then(|| work_f64(bits) / rate),
+            history: history.clone(),
+            mempool_history: mempool_history.clone(),
+            gaps: blocks.windows(2).rev().map(|w| w[0].time.saturating_sub(w[1].time) as f32).collect(),
+            difficulty: if bits == 0 { 0.0 } else { work_f64(bits) / work_f64(0x1d00_ffff) },
+            log: log.iter().cloned().collect(),
+            fatal,
+            contracts: contracts.clone(),
+            unknown_votes: *unknown_votes,
+        };
+
+        *snap.lock().unwrap() = s;
+        repaint();
+        for _ in 0..10 {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picked_folder_gets_its_own_subfolder_unless_it_is_ours() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(data_dir_in(root.path()), root.path()); // empty: use as it is
+        std::fs::write(root.path().join("photo.jpg"), b"x").unwrap();
+        assert_eq!(data_dir_in(root.path()), root.path().join("Nothings"));
+        std::fs::write(root.path().join("wallet.phrase"), b"x").unwrap();
+        assert_eq!(data_dir_in(root.path()), root.path()); // already a data folder
+        assert!(free_space(&root.path().join("not/yet/made")).is_some());
+        assert!(check_dir(&root.path().join("new")).is_ok());
+    }
+
+    #[test]
+    fn errors_follow_the_language() {
+        let e = CoreError::Address(AddressError::Invalid);
+        assert!(e.text(Lang::Ru).starts_with("Адрес: неверный адрес"));
+        assert!(e.text(Lang::En).starts_with("Address: not a valid address"));
+        let short = CoreError::Wallet(WalletError::Insufficient { have: COIN, need: 2 * COIN });
+        assert_eq!(short.text(Lang::Ru), "Не хватает монет: доступно 1 NTH, нужно 2 NTH с комиссией.");
+    }
+
+    #[test]
+    fn settings_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Config::load(dir.path());
+        assert_eq!((c.theme, c.zoom, c.show_intro), (Theme::System, 1.0, true));
+        c.theme = Theme::Light;
+        c.zoom = 1.25;
+        c.show_intro = false;
+        c.lang = Lang::Ru;
+        c.save(dir.path());
+        let back = Config::load(dir.path());
+        assert_eq!(back.zoom, 1.25);
+        assert_eq!((back.theme, back.zoom, back.show_intro, back.lang), (Theme::Light, 1.25, false, Lang::Ru));
+    }
+}

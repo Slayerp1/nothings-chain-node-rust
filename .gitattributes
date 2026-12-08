@@ -1,0 +1,9 @@
+# Text is stored with Unix line endings in the repository, whatever the checkout does.
+* text=auto
+# Files run or read on Linux keep Unix line endings, also in a Windows checkout.
+*.sh text eol=lf
+*.service text eol=lf
+# Binary assets.
+*.png binary
+*.ico binary
+*.ttf binary

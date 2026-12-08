@@ -1,0 +1,12 @@
+[package]
+name = "nothings_gpu"
+version = "0.1.0"
+edition = "2024"
+description = "OpenCL nonce search for the Nothings miner"
+license = "MIT"
+repository = "https://github.com/ailewang/nothings-chain-node-rust"
+publish = false
+
+[dependencies]
+opencl3 = "0.12.4"
+sha2 = "0.11.3"

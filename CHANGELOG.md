@@ -1,0 +1,15 @@
+# Changes
+
+## 0.2.0 (unreleased)
+
+First public version. Pre-launch: the genesis is provisional and the code is unaudited.
+
+- Consensus: hybrid Ed25519 + ML-DSA-44 signatures, spending policies (multisig, hash locks,
+  absolute and relative time locks), version-bit upgrades, exact 21,443,252-coin supply.
+- Storage: block files with a database index, crash recovery, reindex, pruning.
+- Network: post-quantum encrypted transport, headers-first sync, an address book that resists
+  poisoning, and connections shaped like Bitcoin Core's: listening by default, 8 ordinary and
+  2 nonblocks-only outbound peers, the public address learned from peers.
+- `nothings`: the terminal node with wallet, CPU/GPU miner and commands for a running node;
+  static Linux builds (x86_64, aarch64) and a hardened systemd service.
+- Nothings Core: the desktop app with wallet, miner, contracts and settings.

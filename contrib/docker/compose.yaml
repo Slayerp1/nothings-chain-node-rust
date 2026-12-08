@@ -1,0 +1,63 @@
+# Five test-network nodes in a private network, each with its own wallet and data volume.
+#
+#   node1  mines, everyone can reach it         172.28.0.11   (also 127.0.0.1:19001 on this PC)
+#   node2  plain node, connects to node1        172.28.0.12
+#   node3  mines too, so two miners compete     172.28.0.13
+#   node4  plain node, connects to node2, node3 172.28.0.14
+#   node5  plain node, reaches the rest only through node4
+#
+# Start, inspect and stop with testnet.ps1 (see TESTNET.md).
+
+name: nothings-testnet
+
+x-node: &node
+  build: .
+  image: nothings-node:test
+  restart: unless-stopped
+  stop_grace_period: 60s
+  init: true
+
+services:
+  node1:
+    <<: *node
+    command: ["node", "--listen", "0.0.0.0:9000", "--mine", "--threads", "1"]
+    ports: ["127.0.0.1:19001:9000"]
+    networks: { testnet: { ipv4_address: 172.28.0.11 } }
+    volumes: ["node1:/data"]
+
+  node2:
+    <<: *node
+    command: ["node", "--listen", "0.0.0.0:9000", "--connect", "172.28.0.11:9000"]
+    networks: { testnet: { ipv4_address: 172.28.0.12 } }
+    volumes: ["node2:/data"]
+
+  node3:
+    <<: *node
+    command: ["node", "--listen", "0.0.0.0:9000", "--mine", "--threads", "1", "--connect", "172.28.0.11:9000", "--connect", "172.28.0.12:9000"]
+    networks: { testnet: { ipv4_address: 172.28.0.13 } }
+    volumes: ["node3:/data"]
+
+  node4:
+    <<: *node
+    command: ["node", "--listen", "0.0.0.0:9000", "--connect", "172.28.0.12:9000", "--connect", "172.28.0.13:9000"]
+    networks: { testnet: { ipv4_address: 172.28.0.14 } }
+    volumes: ["node4:/data"]
+
+  node5:
+    <<: *node
+    command: ["node", "--listen", "0.0.0.0:9000", "--connect", "172.28.0.14:9000"]
+    networks: { testnet: { ipv4_address: 172.28.0.15 } }
+    volumes: ["node5:/data"]
+
+networks:
+  testnet:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+volumes:
+  node1:
+  node2:
+  node3:
+  node4:
+  node5:

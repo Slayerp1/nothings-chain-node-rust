@@ -1,0 +1,12 @@
+/target
+.env
+*.key
+
+wallet.phrase
+*.phrase
+address.*.txt
+addresses.*.txt
+.claude/
+
+# Test-network binary copied in by contrib/docker/testnet.ps1
+/contrib/docker/bin/

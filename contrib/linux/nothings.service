@@ -1,0 +1,57 @@
+# The Nothings node as a systemd service. Installed by install.sh; options go in
+# /etc/default/nothings (NOTHINGS_ARGS), for example:
+#   NOTHINGS_ARGS="--mine --threads 4"   (peers are accepted on port 9000 by default)
+# Then: systemctl restart nothings. Logs: journalctl -u nothings -f
+
+[Unit]
+Description=Nothings node
+Documentation=https://github.com/ailewang/nothings-chain-node-rust
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nothings
+Group=nothings
+Environment=NOTHINGS_DIR=/var/lib/nothings
+Environment=NO_COLOR=1
+Environment=NOTHINGS_ARGS=
+EnvironmentFile=-/etc/default/nothings
+ExecStart=/usr/local/bin/nothings node $NOTHINGS_ARGS
+# The node saves its state on TERM; give it time before a hard kill.
+KillSignal=SIGTERM
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=10
+LimitNOFILE=8192
+
+# The node needs its data folder and the network, nothing else.
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/nothings
+PrivateTmp=true
+PrivateDevices=true
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
