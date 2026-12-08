@@ -12,7 +12,7 @@ publish = false
 build = "build.rs"
 
 [dependencies]
-bip39 = "2"
+bip39 = { version = "2", features = ["zeroize"] }
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11", "wayland"], optional = true }
 getrandom = "0.4.3"
 fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-sha2-256s"] }
@@ -29,12 +29,18 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "syn
 zeroize = "1.9.2"
 rfd = { version = "0.18", optional = true }
 fs4 = { version = "1", optional = true }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+flate2 = "1.1.11"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"], optional = true }
+semver = { version = "1.0.28", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 
 # The desktop app needs a window system; a server builds without it:
 #   cargo build --release --no-default-features --bin nothings
 [features]
 default = ["desktop"]
-desktop = ["dep:eframe", "dep:fs4", "dep:qrcode", "dep:rfd"]
+desktop = ["dep:eframe", "dep:fs4", "dep:image", "dep:qrcode", "dep:rfd", "dep:semver", "dep:serde_json"]
 
 [[bin]]
 name = "nothings-core"

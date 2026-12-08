@@ -15,6 +15,7 @@ use crate::hash::{Hash256, sha256};
 use fips205::slh_dsa_sha2_256s as slh;
 use fips205::traits::{KeyGen, SerDes, Signer, Verifier};
 use libcrux_ml_dsa::ml_dsa_87::{self, MLDSA87KeyPair, MLDSA87Signature, MLDSA87VerificationKey};
+use zeroize::{Zeroize, Zeroizing};
 
 /// ML-DSA-87 verification key and signature sizes (FIPS 204, Table 2).
 pub const MLDSA_PUB_BYTES: usize = 2592;
@@ -56,16 +57,24 @@ pub fn verify(pubkey: &[u8], sig: &[u8], msg: &Hash256) -> bool {
     slh_pk.verify(msg, slh_sig, CONTEXT)
 }
 
+/// A private key pair. Its secret parts are wiped from memory when it is dropped (the
+/// SLH-DSA key by its own library, the ML-DSA key here), and so is every seed on the way.
 pub struct Keypair {
     ml: MLDSA87KeyPair,
     slh: slh::PrivateKey,
     slh_pub: [u8; SLH_PUB_BYTES],
 }
 
-fn derive(domain: &[u8], seed: &[u8; 32]) -> [u8; 32] {
-    let mut m = domain.to_vec();
+impl Drop for Keypair {
+    fn drop(&mut self) {
+        self.ml.signing_key.as_mut_slice().zeroize();
+    }
+}
+
+fn derive(domain: &[u8], seed: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut m = Zeroizing::new(domain.to_vec());
     m.extend_from_slice(seed);
-    sha256(&m)
+    Zeroizing::new(sha256(&m))
 }
 
 impl Keypair {
@@ -73,12 +82,12 @@ impl Keypair {
     pub fn from_seed(seed: &[u8; 32]) -> Self {
         let [sk_seed, sk_prf, pk_seed] = SEED_SLH_DOMAINS.map(|d| derive(d, seed));
         let (slh_pub, slh) = slh::KG::keygen_from_seed(&sk_seed, &sk_prf, &pk_seed);
-        Self { ml: ml_dsa_87::generate_key_pair(derive(SEED_MLDSA_DOMAIN, seed)), slh, slh_pub: slh_pub.into_bytes() }
+        Self { ml: ml_dsa_87::generate_key_pair(*derive(SEED_MLDSA_DOMAIN, seed)), slh, slh_pub: slh_pub.into_bytes() }
     }
 
     pub fn generate() -> Self {
-        let mut seed = [0u8; 32];
-        getrandom::fill(&mut seed).expect("operating system randomness");
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut seed[..]).expect("operating system randomness");
         Self::from_seed(&seed)
     }
 
@@ -97,11 +106,16 @@ impl Keypair {
     /// Both signatures over `msg` (`SIG_BYTES`). Both schemes sign deterministically (the
     /// variants FIPS 204 and 205 allow), so signing the same data twice gives the same bytes
     /// and a transaction's id does not change under re-signing.
+    ///
+    /// The signature is checked before it leaves: a computing fault (a flipped bit in memory,
+    /// say) can make a signature that gives away part of the key, and such a signature must
+    /// never be published. A check that fails stops the program rather than return it.
     pub fn sign(&self, msg: &Hash256) -> Vec<u8> {
         let mut o = Vec::with_capacity(SIG_BYTES);
         let ml = ml_dsa_87::sign(&self.ml.signing_key, msg, CONTEXT, [0u8; 32]).expect("context is short enough");
         o.extend_from_slice(ml.as_ref());
         o.extend_from_slice(&self.slh.try_sign(msg, CONTEXT, false).expect("context is short enough"));
+        assert!(verify(&self.public(), &o, msg), "a signature just made does not verify: a hardware fault? Nothing was signed");
         o
     }
 }
@@ -191,7 +205,7 @@ mod tests {
             assert!(ml_dsa_87::avx2::verify(&vk, &msg, CONTEXT, &s).is_ok());
         }
         // The portable backend must agree on keys and signatures byte for byte.
-        let portable_kp = ml_dsa_87::portable::generate_key_pair(derive(SEED_MLDSA_DOMAIN, &[9; 32]));
+        let portable_kp = ml_dsa_87::portable::generate_key_pair(*derive(SEED_MLDSA_DOMAIN, &[9; 32]));
         assert_eq!(portable_kp.verification_key.as_ref(), &kp.public()[..MLDSA_PUB_BYTES]);
         let psig = ml_dsa_87::portable::sign(&portable_kp.signing_key, &msg, CONTEXT, [0; 32]).unwrap();
         assert_eq!(psig.as_ref(), &sig[..MLDSA_SIG_BYTES]);

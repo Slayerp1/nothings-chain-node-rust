@@ -14,7 +14,10 @@
 mod app;
 mod contracts;
 mod engine;
+mod files;
+mod icons;
 mod kit;
+mod update;
 
 use nothings_chain::network::Network;
 use std::path::PathBuf;
@@ -45,8 +48,10 @@ fn main() -> eframe::Result {
         eprintln!("usage: nothings-core [--testnet | --regtest] [--dir PATH]");
         std::process::exit(2);
     }
-    let mut viewport = eframe::egui::ViewportBuilder::default().with_title("Nothings Core").with_inner_size([1040.0, 680.0]).with_min_inner_size([380.0, 480.0]);
-    // The Nothings mark in the title bar and the task bar (the .exe file gets it from build.rs).
+    let mut viewport =
+        eframe::egui::ViewportBuilder::default().with_title("Nothings Core").with_inner_size([1200.0, 780.0]).with_min_inner_size([380.0, 480.0]).with_drag_and_drop(true).with_decorations(false);
+    // The window draws its own title bar (app/window.rs).
+    // The Nothings mark in the task bar (the .exe file gets it from build.rs).
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/nothings-core-icon.png")) {
         viewport = viewport.with_icon(icon);
     }

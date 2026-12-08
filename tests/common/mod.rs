@@ -1,5 +1,5 @@
-//! Shared test keys. Hybrid keys (Ed25519 + ML-DSA-44) cost a few milliseconds to
-//! derive, so each seed is derived once per test binary and shared.
+//! Shared test keys. Hybrid keys (ML-DSA-87 + SLH-DSA-SHA2-256s) take a while to derive,
+//! so each seed is derived once per test binary and shared.
 #![allow(dead_code)]
 
 use nothings_chain::hash::Hash256;

@@ -147,7 +147,9 @@ The branches form a hash tree, and the lock is a fingerprint of its root. A paym
 only the branch it uses, so the other keys and conditions stay private.
 
 From these parts come shared wallets, savings that cannot be moved before a date, swaps with
-other blockchains (hash-time-locked contracts) and, in principle, payment channels.
+other blockchains (hash-time-locked contracts) and, in principle, payment channels. A swap
+with another blockchain needs a contract there locked the same way: SHA-256 of a 32-byte
+secret.
 
 Owners of a shared coin pass a **partially signed payment** to each other as text
 (`nothings-pst1:...`) until enough of them have signed.
@@ -268,8 +270,11 @@ that file can spend the coins. Write the words on paper and keep them safe.
   using a key only its owner can read. It has no web page.
 - **Nothings Core** is the desktop app. Besides the wallet and miner it manages **contracts**:
   shared addresses, time-locked savings and swaps. It shows their balances, prepares and signs
-  their payments, combines signatures from co-owners, and completes a swap by itself once the
-  other side reveals the secret on the chain.
+  their payments, combines signatures from co-owners, and finishes a swap by itself while it
+  runs: it claims with the secret once the other side reveals it on the chain, and takes back
+  coins it paid in once the refund time comes. It never reveals a secret it made itself (the
+  owner first checks that the partner paid), and it refuses a swap whose refund times would
+  let the partner take both sides.
 
 ## 12. Risks
 

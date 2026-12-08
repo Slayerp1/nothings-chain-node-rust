@@ -62,8 +62,8 @@ impl Nonblock {
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(bytes);
         let header = NonblockHeader::read(&mut r)?;
-        let n = r.count(1)?;
-        let mut txs = Vec::with_capacity(n);
+        let n = r.count(crate::tx::MIN_TX_BYTES)?;
+        let mut txs = crate::codec::prealloc(n);
         for _ in 0..n {
             txs.push(Transaction::read(&mut r)?);
         }

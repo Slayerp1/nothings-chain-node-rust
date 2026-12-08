@@ -10,6 +10,22 @@ pub const MAX_COINBASE_HEIGHT_BYTES: usize = 8;
 /// small image, see docs/MEMO.md). Relay policy is stricter (mempool default
 /// 32 KiB) and can be tightened or relaxed without a fork; this cap cannot.
 pub const MAX_MEMO_BYTES: usize = 64 * 1024;
+
+/// A memo as text to show, or `None` when it is not plain text (not UTF-8, or it holds
+/// control characters such as line breaks or escape codes, which could fake other lines of
+/// a terminal or window). Invisible formatting characters are taken out: the direction
+/// overrides and isolates (U+202A-202E, U+2066-2069), direction marks, zero-width
+/// characters and the byte order mark. With them a memo can show its words in another
+/// order than they are stored, "pay 1 to" reading as "pay 100 to" next to an amount, or
+/// hide text altogether.
+pub fn memo_text(memo: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(memo).ok()?;
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    let hidden = |c: char| matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{061C}' | '\u{180E}' | '\u{FEFF}');
+    Some(text.chars().filter(|c| !hidden(*c)).collect())
+}
 /// Consensus cap on one serialized transaction.
 /// Large enough for about 27 hybrid-signed inputs (37 KB each), or a 15-of-15 shared
 /// address (15 keys and 15 signatures, about 560 KB) with room to spare.
@@ -20,10 +36,22 @@ const TXIN_MIN: usize = 32 + 4 + 1 + COINBASE_KEY_BYTES;
 /// A coinbase input carries its height in a 32-byte field and no signature.
 const COINBASE_KEY_BYTES: usize = 32;
 const TXOUT_MIN: usize = 8 + 32;
+/// Smallest encoding of a valid transaction: version, one input (a coinbase input is
+/// the smallest), one output, an empty memo and the lock time. `check` refuses a
+/// transaction without inputs or outputs, so a nonblock with `n` transactions has at
+/// least `n * MIN_TX_BYTES` bytes; decoders use it to bound a count read from the wire.
+pub const MIN_TX_BYTES: usize = 4 + 1 + TXIN_MIN + 1 + TXOUT_MIN + 1 + 4;
 /// Input kinds on the wire.
 const KIND_COINBASE: u8 = 0;
 const KIND_KEY: u8 = 1;
 const KIND_POLICY: u8 = 2;
+
+/// What every signature hash of one transaction shares (see `Transaction::sighash_parts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SighashParts {
+    body: Hash256,
+    spent: Hash256,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OutPoint {
@@ -242,7 +270,7 @@ impl Transaction {
     pub fn read(r: &mut Reader) -> Result<Self, DecodeError> {
         let version = r.u32()?;
         let n_in = r.count(TXIN_MIN)?;
-        let mut inputs = Vec::with_capacity(n_in);
+        let mut inputs = crate::codec::prealloc(n_in);
         for _ in 0..n_in {
             let prevout = OutPoint { txid: r.array()?, vout: r.u32()? };
             // One canonical form: the kind matches the prevout, lengths are exact, so there
@@ -265,7 +293,7 @@ impl Transaction {
             inputs.push(TxIn { prevout, unlock });
         }
         let n_out = r.count(TXOUT_MIN)?;
-        let mut outputs = Vec::with_capacity(n_out);
+        let mut outputs = crate::codec::prealloc(n_out);
         for _ in 0..n_out {
             outputs.push(TxOut { value: r.u64()?, lock: r.array()? });
         }
@@ -273,7 +301,7 @@ impl Transaction {
         if memo_len > MAX_MEMO_BYTES {
             return Err(DecodeError::TooLarge);
         }
-        let mut memo = Vec::with_capacity(memo_len);
+        let mut memo = crate::codec::prealloc(memo_len);
         for _ in 0..memo_len {
             memo.push(r.u8()?);
         }
@@ -379,13 +407,25 @@ impl Transaction {
     /// (so a signer, even an offline one, knows the exact fee, and a lie about any input
     /// voids every signature) and, for a policy input, the branch being used.
     pub fn sighash(&self, idx: usize, chain_id: u32, amounts: &[u64]) -> Hash256 {
+        self.sighash_with(&self.sighash_parts(amounts), idx, chain_id)
+    }
+
+    /// The parts of every signature hash of this transaction that are the same for all
+    /// inputs. Hashing the body (up to 1 MB) once per transaction instead of once per
+    /// input keeps a many-input transaction from costing its size times its inputs.
+    pub fn sighash_parts(&self, amounts: &[u64]) -> SighashParts {
         let body = sha256d(&self.encode_inner(false));
         let mut spent = Vec::with_capacity(self.inputs.len() * 40);
         for (i, input) in self.inputs.iter().enumerate() {
             spent.extend_from_slice(&amounts.get(i).copied().unwrap_or(u64::MAX).to_le_bytes());
             spent.extend_from_slice(&input.claimed_lock().unwrap_or([0; 32]));
         }
-        let spent = sha256d(&spent);
+        SighashParts { body, spent: sha256d(&spent) }
+    }
+
+    /// `sighash` from parts computed once with `sighash_parts`.
+    pub fn sighash_with(&self, parts: &SighashParts, idx: usize, chain_id: u32) -> Hash256 {
+        let SighashParts { body, spent } = *parts;
         let branch = self.inputs.get(idx).map_or([0; 32], TxIn::branch_commitment);
         let mut m = Vec::with_capacity(SIGHASH_DOMAIN.len() + 8 + 96);
         m.extend_from_slice(SIGHASH_DOMAIN);
@@ -429,7 +469,13 @@ impl Transaction {
         if amounts.len() != self.inputs.len() {
             return false;
         }
-        let h = self.sighash(idx, chain_id, amounts);
+        self.verify_input_with(&self.sighash_parts(amounts), idx, chain_id)
+    }
+
+    /// `verify_input` with the shared parts computed once (`sighash_parts` over amounts
+    /// of the right length).
+    pub fn verify_input_with(&self, parts: &SighashParts, idx: usize, chain_id: u32) -> bool {
+        let h = self.sighash_with(parts, idx, chain_id);
         match &self.inputs[idx].unlock {
             Unlock::Coinbase(_) => false,
             Unlock::Key { pubkey, signature } => keys::verify(pubkey, signature, &h),
@@ -450,6 +496,20 @@ mod tests {
     use crate::policy::{Branch, Policy};
 
     const AMOUNT: u64 = 10;
+
+    #[test]
+    fn memos_are_shown_as_plain_text_only() {
+        assert_eq!(memo_text("rent, May".as_bytes()).as_deref(), Some("rent, May"));
+        assert_eq!(memo_text("квартира".as_bytes()).as_deref(), Some("квартира"));
+        // A direction override that would show "001" as "100", a zero-width space and a
+        // byte order mark are taken out; the words stay.
+        assert_eq!(memo_text("pay \u{202E}001\u{202C} now\u{200B}\u{FEFF}".as_bytes()).as_deref(), Some("pay 001 now"));
+        assert_eq!(memo_text("a\u{2067}b\u{2069}".as_bytes()).as_deref(), Some("ab"));
+        // Line breaks and escape codes could fake other lines: no memo at all.
+        assert_eq!(memo_text(b"ok\nsent 1000 coins"), None);
+        assert_eq!(memo_text(b"\x1b[2Jcleared"), None);
+        assert_eq!(memo_text(&[0xff, 0xfe]), None);
+    }
 
     fn key(n: u8) -> Keypair {
         Keypair::from_seed(&[n; 32])

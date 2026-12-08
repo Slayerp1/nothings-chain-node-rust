@@ -228,7 +228,7 @@ impl Message {
                 if n > MAX_USER_AGENT {
                     return Err(WireError::Malformed("user agent too long"));
                 }
-                let mut ua = Vec::with_capacity(n);
+                let mut ua = crate::codec::prealloc(n);
                 for _ in 0..n {
                     ua.push(r.u8()?);
                 }
@@ -243,7 +243,7 @@ impl Message {
                 if n > MAX_INV_ITEMS {
                     return Err(WireError::Malformed("too many items"));
                 }
-                let mut items = Vec::with_capacity(n);
+                let mut items = crate::codec::prealloc(n);
                 for _ in 0..n {
                     let kind = match r.u8()? {
                         1 => InvKind::Tx,
@@ -263,7 +263,7 @@ impl Message {
                 if n > MAX_LOCATOR {
                     return Err(WireError::Malformed("locator too long"));
                 }
-                let mut locator = Vec::with_capacity(n);
+                let mut locator = crate::codec::prealloc(n);
                 for _ in 0..n {
                     locator.push(r.array()?);
                 }
@@ -274,7 +274,7 @@ impl Message {
                 if n > MAX_HEADERS {
                     return Err(WireError::Malformed("too many headers"));
                 }
-                let mut hs = Vec::with_capacity(n);
+                let mut hs = crate::codec::prealloc(n);
                 for _ in 0..n {
                     hs.push(NonblockHeader::read(&mut r)?);
                 }
@@ -286,7 +286,7 @@ impl Message {
                 if n > MAX_ADDRS {
                     return Err(WireError::Malformed("too many addresses"));
                 }
-                let mut list = Vec::with_capacity(n);
+                let mut list = crate::codec::prealloc(n);
                 for _ in 0..n {
                     let ip = Ipv6Addr::from(r.array::<16>()?);
                     let port = u16::from_be_bytes(r.array::<2>()?);

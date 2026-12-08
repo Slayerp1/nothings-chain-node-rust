@@ -20,12 +20,13 @@ mod control;
 use cli::{bold, cyan, dim, green, red, yellow};
 use nothings_chain::genesis;
 use nothings_chain::hash::Hash256;
-use nothings_chain::mempool::{Mempool, MempoolConfig};
+use nothings_chain::mempool::{FeeSpeed, Mempool, MempoolConfig};
 use nothings_chain::miner::Miner;
 use nothings_chain::net::node::{Node, NodeConfig};
 use nothings_chain::network::Network;
 use nothings_chain::params::Params;
 use nothings_chain::storage::PersistentChain;
+use nothings_chain::vault;
 use nothings_chain::wallet::{MAX_ADDRESSES, Wallet};
 use std::io::{BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
@@ -91,26 +92,21 @@ fn address_path(dir: &Path, net: &str) -> PathBuf {
     dir.join(format!("address.{net}.txt"))
 }
 
-#[cfg(unix)]
+/// A new file only this account can open, on disk before it returns.
 fn private_file(path: &Path, content: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-    f.write_all(content.as_bytes())
-}
-#[cfg(not(unix))]
-fn private_file(path: &Path, content: &str) -> std::io::Result<()> {
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-    f.write_all(content.as_bytes())
+    nothings_chain::private::write_new(path, content.as_bytes())
 }
 
-#[cfg(unix)]
 fn private_dir(path: &Path) {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path).unwrap_or_else(|e| die(&format!("cannot create {}: {e}", path.display())));
+    nothings_chain::private::create_dir(path).unwrap_or_else(|e| die(&format!("cannot create {}: {e}", path.display())));
 }
-#[cfg(not(unix))]
-fn private_dir(path: &Path) {
-    std::fs::create_dir_all(path).unwrap_or_else(|e| die(&format!("cannot create {}: {e}", path.display())));
+
+/// Close the data folder to the other accounts of this computer (on Windows; elsewhere it
+/// got its mode when it was made). Says so if the disk does not allow it.
+fn restrict_dir(dir: &Path) {
+    if let Err(e) = nothings_chain::private::restrict(dir) {
+        eprintln!("{} {e}: other accounts on this computer may be able to read the wallet phrase in {}", yellow("warning:"), dir.display());
+    }
 }
 
 /// Write both public addresses next to the phrase.
@@ -118,14 +114,69 @@ fn write_addresses(dir: &Path, w: &Wallet) {
     for kind in Network::ALL {
         let n = network(kind);
         let path = address_path(dir, n.name);
-        let _ = std::fs::remove_file(&path);
-        private_file(&path, &format!("{}\n", w.address(&n.params))).unwrap_or_else(|e| die(&format!("cannot write {}: {e}", path.display())));
+        nothings_chain::private::replace(&path, format!("{}\n", w.address(&n.params)).as_bytes()).unwrap_or_else(|e| die(&format!("cannot write {}: {e}", path.display())));
     }
 }
 
-pub fn load_wallet(dir: &Path) -> Result<Wallet, String> {
+/// The wallet, opened with `password` if its file has one.
+pub fn load_wallet(dir: &Path, password: Option<&str>) -> Result<Wallet, String> {
     let text = zeroize::Zeroizing::new(std::fs::read_to_string(phrase_path(dir)).map_err(|_| format!("no wallet in {}: run `nothings wallet new`", dir.display()))?);
-    Ok(Wallet::from_phrase(&text).map_err(|e| e.to_string())?.with_addresses(address_count(dir)))
+    let phrase = if vault::is_sealed(&text) {
+        let pw = password.ok_or("the wallet file has a password; type it when asked (in an interactive terminal)")?;
+        vault::open(&text, pw).map_err(|e| e.to_string())?
+    } else {
+        text
+    };
+    Ok(Wallet::from_phrase(&phrase).map_err(|e| e.to_string())?.with_addresses(address_count(dir)))
+}
+
+/// Whether the wallet file in `dir` has a password.
+fn wallet_sealed(dir: &Path) -> bool {
+    std::fs::read_to_string(phrase_path(dir)).is_ok_and(|t| vault::is_sealed(&t))
+}
+
+/// The wallet password, asked in the terminal, if the file has one.
+fn ask_password(dir: &Path) -> Option<zeroize::Zeroizing<String>> {
+    if !wallet_sealed(dir) {
+        return None;
+    }
+    if !std::io::stdin().is_terminal() {
+        die("the wallet file has a password: run this in an interactive terminal to type it");
+    }
+    Some(read_password("Wallet password: "))
+}
+
+/// The wallet, asking for its password in the terminal when the file has one.
+fn open_wallet(dir: &Path) -> Wallet {
+    let pw = ask_password(dir);
+    load_wallet(dir, pw.as_deref().map(String::as_str)).unwrap_or_else(|e| die(&e))
+}
+
+/// A new password typed twice; empty means none. Too short ones are refused.
+fn new_password() -> Option<zeroize::Zeroizing<String>> {
+    loop {
+        let pw = read_password(&format!("New password (at least {} characters; empty for none): ", vault::MIN_PASSWORD_CHARS));
+        if pw.is_empty() {
+            return None;
+        }
+        if pw.chars().count() < vault::MIN_PASSWORD_CHARS {
+            println!("{}", yellow(&format!("Too short: use at least {} characters.", vault::MIN_PASSWORD_CHARS)));
+            continue;
+        }
+        if *read_password("The same password again: ") != *pw {
+            println!("{}", yellow("The two do not match; start again."));
+            continue;
+        }
+        return Some(pw);
+    }
+}
+
+/// The text of the wallet file: the phrase, sealed with `password` if there is one.
+fn wallet_file_text(phrase: &str, password: Option<&str>) -> zeroize::Zeroizing<String> {
+    match password {
+        Some(pw) => zeroize::Zeroizing::new(vault::seal(phrase, pw).unwrap_or_else(|e| die(&e.to_string()))),
+        None => zeroize::Zeroizing::new(format!("{phrase}\n")),
+    }
 }
 
 /// All addresses in use, one per line, primary first. Public data: the node watches them
@@ -154,8 +205,7 @@ fn write_address_list(dir: &Path, w: &Wallet, count: u32) {
         let n = network(kind);
         let path = address_list_path(dir, n.name);
         let text: String = locks.iter().map(|l| format!("{}\n", nothings_chain::address::encode(&n.params, l))).collect();
-        let _ = std::fs::remove_file(&path);
-        private_file(&path, &text).unwrap_or_else(|e| die(&format!("cannot write {}: {e}", path.display())));
+        nothings_chain::private::replace(&path, text.as_bytes()).unwrap_or_else(|e| die(&format!("cannot write {}: {e}", path.display())));
     }
 }
 
@@ -171,6 +221,40 @@ fn open_chain(dir: &Path, net: &Net) -> PersistentChain {
         };
         die(&format!("cannot open the chain in {}: {e}{hint}", data.display()))
     })
+}
+
+/// A line typed without leaving it on the screen. On Linux and macOS the terminal stops
+/// echoing while it is typed; on Windows a terminal that understands escape codes is wiped,
+/// scrollback included, once it is read (the console cannot be told not to echo without
+/// system calls this program does not make), and any other is asked to be cleared.
+fn read_hidden(prompt: &str) -> zeroize::Zeroizing<String> {
+    print!("{prompt}");
+    std::io::stdout().flush().ok();
+    #[cfg(unix)]
+    let silent = std::process::Command::new("stty").arg("-echo").stdin(std::process::Stdio::inherit()).status().is_ok_and(|s| s.success());
+    let mut line = zeroize::Zeroizing::new(String::new());
+    std::io::stdin().lock().read_line(&mut line).ok();
+    #[cfg(unix)]
+    if silent {
+        let _ = std::process::Command::new("stty").arg("echo").stdin(std::process::Stdio::inherit()).status();
+        println!();
+    }
+    #[cfg(not(unix))]
+    {
+        if cli::understands_escapes() {
+            println!("\x1b[2J\x1b[3J\x1b[H{prompt}{}", dim("(hidden)"));
+        } else {
+            println!("{}", yellow("Clear the window now (type `cls`) so the words do not stay on the screen."));
+        }
+    }
+    line
+}
+
+/// A password typed in the terminal: not echoed on Linux and macOS; on Windows the screen is
+/// wiped once it is read, as for the recovery words.
+fn read_password(prompt: &str) -> zeroize::Zeroizing<String> {
+    let line = read_hidden(prompt);
+    zeroize::Zeroizing::new(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
 fn require_tty(what: &str) {
@@ -481,6 +565,10 @@ fn history(dir: &Path, net: &Net, n: &str) {
 
 fn send(dir: &Path, net: &Net, mut args: Vec<String>) {
     let memo = arg_value(&mut args, "--memo").unwrap_or_default();
+    let speed = arg_value(&mut args, "--fee").unwrap_or_else(|| "normal".into());
+    if FeeSpeed::parse(&speed).is_none() {
+        die("--fee takes slow, normal, fast or a number of units per 1000 bytes");
+    }
     let yes = flag(&mut args, &["--yes", "-y"]);
     let [to, amount] = args.as_slice() else {
         eprint!("{}", cli::help(Some("send")));
@@ -490,12 +578,15 @@ fn send(dir: &Path, net: &Net, mut args: Vec<String>) {
         die(&format!("the memo is longer than {} bytes", control::MAX_MEMO));
     }
     let units = cli::parse_amount(amount).filter(|u| *u > 0).unwrap_or_else(|| die("write the amount in coins, like 1.5 (up to 8 decimals)"));
-    let quote = ask(dir, net, &["quote", to, amount, &memo]);
+    let pw = ask_password(dir);
+    let pw = pw.as_deref().map(String::as_str);
+    let quote = control::call_with_password(dir, net, &["quote", to, amount, &memo, &speed], pw).unwrap_or_else(|e| die(&e));
     let fee: u64 = control::field(&quote, "fee").and_then(|v| v.parse().ok()).unwrap_or_else(|| die("the node gave no fee"));
+    let rate = control::field(&quote, "rate").unwrap_or("?").to_string();
     println!("  {}  {}", dim("to     "), cyan(to));
     println!("  {}  {} coins", dim("amount "), bold(&cli::coins(units)));
-    println!("  {}  {} coins", dim("fee    "), cli::coins(fee));
-    println!("  {}  {} coins", dim("total  "), bold(&cli::coins(units + fee)));
+    println!("  {}  {} coins  {}", dim("fee    "), cli::coins(fee), dim(&format!("({speed}: {rate} units per 1000 bytes)")));
+    println!("  {}  {} coins", dim("total  "), bold(&cli::coins(units.saturating_add(fee))));
     if !memo.is_empty() {
         println!("  {}  {memo}  {}", dim("memo   "), dim("(visible to everyone)"));
     }
@@ -512,7 +603,7 @@ fn send(dir: &Path, net: &Net, mut args: Vec<String>) {
             return;
         }
     }
-    let done = ask(dir, net, &["send", to, amount, &memo, &fee.to_string()]);
+    let done = control::call_with_password(dir, net, &["send", to, amount, &memo, &fee.to_string(), &speed], pw).unwrap_or_else(|e| die(&e));
     println!("{} txid {}", green("Sent."), control::field(&done, "txid").unwrap_or("?"));
 }
 
@@ -559,8 +650,11 @@ fn wallet_cmd(dir: &Path, kind: Network, args: &[String]) {
                 die("a wallet already exists here; refusing to overwrite it");
             }
             private_dir(dir);
+            restrict_dir(dir);
             let (w, phrase) = Wallet::generate();
-            private_file(&phrase_path(dir), &format!("{}\n", *phrase)).unwrap_or_else(|e| die(&format!("cannot write the phrase file: {e}")));
+            println!("A password locks the wallet file on this computer; the 24 words still restore it anywhere.");
+            let pw = new_password();
+            private_file(&phrase_path(dir), &wallet_file_text(&phrase, pw.as_deref().map(String::as_str))).unwrap_or_else(|e| die(&format!("cannot write the phrase file: {e}")));
             write_addresses(dir, &w);
             println!("Your recovery phrase (24 words). Write it on paper. Anyone with it can spend your coins;");
             println!("without it they cannot be recovered. Nothing else is stored anywhere.\n");
@@ -570,8 +664,33 @@ fn wallet_cmd(dir: &Path, kind: Network, args: &[String]) {
         }
         Some("phrase") => {
             require_tty("the recovery phrase");
-            let w = load_wallet(dir).unwrap_or_else(|e| die(&e));
+            let w = open_wallet(dir);
             println!("{}", *w.phrase());
+        }
+        // Set, change or remove the password on the wallet file.
+        Some("password") => {
+            require_tty("a password");
+            let w = open_wallet(dir);
+            let had = wallet_sealed(dir);
+            let pw = new_password();
+            if pw.is_none() && !had {
+                println!("Nothing changed: the wallet file has no password.");
+                return;
+            }
+            let text = wallet_file_text(&w.phrase(), pw.as_deref().map(String::as_str));
+            nothings_chain::private::replace(&phrase_path(dir), text.as_bytes()).unwrap_or_else(|e| die(&format!("cannot write the phrase file: {e}")));
+            write_addresses(dir, &w);
+            println!(
+                "{}",
+                green(match (had, pw.is_some()) {
+                    (_, false) => "The password is removed: the wallet file is plain text again.",
+                    (false, true) => "The wallet file is now locked with the password.",
+                    (true, true) => "The password is changed.",
+                })
+            );
+            if pw.is_some() {
+                println!("Forget the password and only the 24 words can bring the wallet back.");
+            }
         }
         Some("address") => {
             let s = std::fs::read_to_string(address_path(dir, net.name)).unwrap_or_else(|_| die(&format!("no wallet in {}: run `nothings wallet new`", dir.display())));
@@ -579,7 +698,7 @@ fn wallet_cmd(dir: &Path, kind: Network, args: &[String]) {
         }
         // Public: what a partner pastes to put this wallet in a shared address or a swap.
         Some("key") => {
-            let w = load_wallet(dir).unwrap_or_else(|e| die(&e));
+            let w = open_wallet(dir);
             println!("{}", w.public_key_text(0));
         }
         Some("restore") => {
@@ -587,19 +706,19 @@ fn wallet_cmd(dir: &Path, kind: Network, args: &[String]) {
             if phrase_path(dir).exists() {
                 die("a wallet already exists here; refusing to overwrite it");
             }
-            print!("Type or paste the 24 words: ");
-            std::io::stdout().flush().ok();
-            let mut line = zeroize::Zeroizing::new(String::new());
-            std::io::stdin().lock().read_line(&mut line).ok();
+            let line = read_hidden("Type or paste the 24 words: ");
             let w = Wallet::from_phrase(&line).unwrap_or_else(|e| die(&e.to_string()));
+            println!("A password locks the wallet file on this computer; the 24 words still restore it anywhere.");
+            let pw = new_password();
             private_dir(dir);
-            private_file(&phrase_path(dir), &format!("{}\n", *w.phrase())).unwrap_or_else(|e| die(&format!("cannot write the phrase file: {e}")));
+            restrict_dir(dir);
+            private_file(&phrase_path(dir), &wallet_file_text(&w.phrase(), pw.as_deref().map(String::as_str))).unwrap_or_else(|e| die(&format!("cannot write the phrase file: {e}")));
             write_addresses(dir, &w);
             println!("Restored. Your address: {}", cyan(&w.address(&net.params)));
             println!("If you had made more addresses, run `nothings wallet rescan` after the node has synced.");
         }
         Some("new-address") => {
-            let w = load_wallet(dir).unwrap_or_else(|e| die(&e));
+            let w = open_wallet(dir);
             let count = address_count(dir);
             if count >= MAX_ADDRESSES {
                 die("this wallet already uses the largest number of addresses");
@@ -614,7 +733,7 @@ fn wallet_cmd(dir: &Path, kind: Network, args: &[String]) {
         // Find coins on addresses made earlier (after a restore). The node must be stopped.
         Some("rescan") => {
             let range: u32 = args.get(1).map(|v| v.parse().unwrap_or_else(|_| die("rescan takes a number of addresses"))).unwrap_or(100);
-            let w = load_wallet(dir).unwrap_or_else(|e| die(&e));
+            let w = open_wallet(dir);
             let locks: Vec<Hash256> = (0..range.clamp(1, MAX_ADDRESSES)).map(|i| w.lock_at(i)).collect();
             let chain = open_chain(dir, &net);
             let found = chain.chain().utxos_for(&locks).unwrap_or_else(|e| die(&e.to_string()));
@@ -672,6 +791,7 @@ fn node(dir: &Path, kind: Network, mut args: Vec<String>) {
     // On the main network a wallet is always made on purpose, in a terminal.
     if regtest && !phrase_path(dir).exists() && !address_path(dir, net.name).exists() {
         private_dir(dir);
+        restrict_dir(dir);
         let (w, phrase) = Wallet::generate();
         private_file(&phrase_path(dir), &format!("{}\n", *phrase)).unwrap_or_else(|e| die(&format!("cannot write the phrase file: {e}")));
         write_addresses(dir, &w);
@@ -679,7 +799,7 @@ fn node(dir: &Path, kind: Network, mut args: Vec<String>) {
     }
     // A wallet made before this network existed has no address files for it yet.
     if !address_path(dir, net.name).exists()
-        && let Ok(w) = load_wallet(dir)
+        && let Ok(w) = load_wallet(dir, None)
     {
         write_addresses(dir, &w);
         write_address_list(dir, &w, address_count(dir));
@@ -692,6 +812,8 @@ fn node(dir: &Path, kind: Network, mut args: Vec<String>) {
         print!("{}", cli::banner(Some(net.name))); // the start menu has shown it already
     }
     println!();
+    // Every start: a folder made by an older version, or copied in, is closed too.
+    restrict_dir(dir);
     let data = dir.join(net.name);
     let chain = open_chain(dir, &net);
     let pool = Mempool::new(MempoolConfig::for_params(&net.params));

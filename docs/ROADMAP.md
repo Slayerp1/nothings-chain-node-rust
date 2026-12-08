@@ -43,12 +43,18 @@ Done:
   SLH-DSA has no second implementation to compare with in this repository yet ([#6](https://github.com/ailewang/nothings-chain-node-rust/issues/6)).
 - Continuous integration: formatting, lints and every test on Linux and Windows for every
   change (`.github/workflows/ci.yml`).
+- An internal security review (December 2026) of the chain rules, storage, mempool, wallet,
+  contracts and both programs; every finding is fixed and has a test (see the
+  [changelog](../CHANGELOG.md)). The network code had only a partial look. This does not
+  replace an independent review (stage 8).
+- On Windows the data folder is closed to other accounts, as on Linux and macOS.
+- A password on the wallet file, Argon2id and XChaCha20-Poly1305 ([#1](https://github.com/ailewang/nothings-chain-node-rust/issues/1)).
 
 Open:
 
 - Coverage-guided fuzzing (`cargo fuzz`, needs the nightly toolchain, easiest on Linux).
 - `cargo deny` (licences, sources, duplicate crates) ([#3](https://github.com/ailewang/nothings-chain-node-rust/issues/3)) and a reproducible build ([#4](https://github.com/ailewang/nothings-chain-node-rust/issues/4)).
-- A password on the wallet file, and owner-only permissions for it on Windows ([#1](https://github.com/ailewang/nothings-chain-node-rust/issues/1)).
+- A full review of the network code (peer handling, sync, relay limits).
 - A decision about majority mining power (checkpoints, a maximum reorganisation depth, merged
   mining or another proof of work). Changing the proof of work is only cheap before launch
   ([#7](https://github.com/ailewang/nothings-chain-node-rust/issues/7)).

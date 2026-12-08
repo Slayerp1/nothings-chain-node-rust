@@ -128,15 +128,25 @@ pub fn retarget(params: &Params, prev_bits: u32, first_time: u64, last_time: u64
     let limit = bits_to_target(params.pow_limit_bits)?;
     let new = bits_to_target(prev_bits)? * actual / expected;
     let new = if new > limit { limit } else { new };
-    if new == BigUint::ZERO {
-        return None;
-    }
+    // A target that would round down to zero is held at 1 (the hardest there is):
+    // refusing it would leave no valid next nonblock and stall the chain for good.
+    let new = new.max(BigUint::from(1u8));
     Some(target_to_bits(&new))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retarget_never_reaches_a_zero_target() {
+        // The hardest target that encodes, made four times harder still.
+        let hardest = target_to_bits(&BigUint::from(1u8));
+        let p = crate::params::Params::mainnet();
+        // The period took a quarter of the expected time (or less): four times harder.
+        let next = retarget(&p, hardest, 0, 1).expect("a target");
+        assert_eq!(bits_to_target(next).unwrap(), BigUint::from(1u8));
+    }
 
     #[test]
     fn compact_roundtrip() {

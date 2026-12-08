@@ -8,6 +8,7 @@
 
 pub mod address;
 pub mod armor;
+pub mod attachment;
 pub mod cache;
 pub mod chain;
 pub mod codec;
@@ -24,7 +25,9 @@ pub mod nonblock;
 pub mod params;
 pub mod policy;
 pub mod pow;
+pub mod private;
 pub mod pst;
 pub mod storage;
 pub mod tx;
+pub mod vault;
 pub mod wallet;

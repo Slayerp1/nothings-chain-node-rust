@@ -58,6 +58,9 @@ pub(super) struct State {
     renaming: Option<(String, String)>,
     my_key: Option<String>,
     copied: Option<String>,
+    /// When a swap secret was put in the clipboard: it is cleared again after
+    /// `SECRET_IN_CLIPBOARD`, so that it is not pasted somewhere else by mistake later.
+    secret_copied: Option<std::time::Instant>,
     /// Outcome of the last action: (is_error, text).
     note: Option<(bool, String)>,
 }
@@ -88,7 +91,28 @@ impl Default for State {
             renaming: None,
             my_key: None,
             copied: None,
+            secret_copied: None,
             note: None,
+        }
+    }
+}
+
+/// How long a copied swap secret stays in the clipboard.
+pub(super) const SECRET_IN_CLIPBOARD: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl State {
+    /// Clear the clipboard once a copied swap secret has been there long enough. Called on
+    /// every frame, whatever tab is open.
+    pub(super) fn forget_secret(&mut self, ctx: &egui::Context) {
+        if let Some(t) = self.secret_copied {
+            match SECRET_IN_CLIPBOARD.checked_sub(t.elapsed()) {
+                Some(left) if !left.is_zero() => ctx.request_repaint_after(left),
+                _ => {
+                    ctx.copy_text(String::new());
+                    self.secret_copied = None;
+                    self.copied = None;
+                }
+            }
         }
     }
 }
@@ -129,7 +153,7 @@ impl App {
             {
                 ui.add_space(8.0);
                 let text = if ru { format!("платёж ждёт подписей: {}", v.missing) } else { format!("a payment waits for {} signature(s)", v.missing) };
-                ui.label(mono(text, 11.0).color(pal(ui).orange));
+                ui.label(mono(text, 12.0).color(pal(ui).orange));
             }
         });
         let wide = ui.available_width() >= WIDE;
@@ -208,39 +232,39 @@ impl App {
                 ui,
                 Some(&c.name),
                 |ui| {
-                    ui.label(mono_strong(format!("{balance} NTH"), 11.5).color(if c.balance > 0 { p.green } else { p.muted }));
+                    ui.label(mono_strong(format!("{balance} NTH"), 12.5).color(if c.balance > 0 { p.green } else { p.muted }));
                     kit::tag(ui, kind, if c.kind == Kind::Htlc { p.yellow } else { p.orange });
                 },
                 |ui| {
                     kit::pad(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 6.0;
-                        ui.add(egui::Label::new(mono(&c.address, 11.5)).wrap());
+                        ui.add(egui::Label::new(mono(&c.address, 12.5)).wrap());
                         for (i, b) in c.branches.iter().enumerate() {
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(mono(if c.branches.len() > 1 { format!("{}.", i + 1) } else { "·".into() }, 11.0).color(p.muted));
+                                ui.label(mono(if c.branches.len() > 1 { format!("{}.", i + 1) } else { "·".into() }, 12.0).color(p.muted));
                                 ui.label(RichText::new(if ru { &b.ru } else { &b.en }).size(12.0));
                                 let ready = if ru { format!("доступно {}", coins(b.ready)) } else { format!("ready {}", coins(b.ready)) };
-                                ui.label(mono(ready, 11.0).color(if b.ready > 0 && b.mine > 0 { p.green } else { p.muted }));
+                                ui.label(mono(ready, 12.0).color(if b.ready > 0 && b.mine > 0 { p.green } else { p.muted }));
                             });
                         }
                         if c.pending > 0 {
-                            ui.label(mono(format!("{} {} NTH", if ru { "уже тратится:" } else { "being spent:" }, coins(c.pending)), 11.0).color(p.orange));
+                            ui.label(mono(format!("{} {} NTH", if ru { "уже тратится:" } else { "being spent:" }, coins(c.pending)), 12.0).color(p.orange));
                         }
                         if let Some(h) = &c.hash {
-                            ui.label(mono(format!("{} {}", if ru { "хеш:" } else { "hash:" }, short(h, 12)), 11.0).color(p.muted)).on_hover_text(h);
+                            ui.label(mono(format!("{} {}", if ru { "хеш:" } else { "hash:" }, short(h, 12)), 12.0).color(p.muted)).on_hover_text(h);
                             match &c.secret {
                                 Some(_) => {
-                                    ui.label(RichText::new(if ru { "Секрет известен этому кошельку." } else { "This wallet knows the secret." }).color(p.green).size(11.5));
+                                    ui.label(RichText::new(if ru { "Секрет известен этому кошельку." } else { "This wallet knows the secret." }).color(p.green).size(12.5));
                                 }
                                 None => {
                                     ui.label(
                                         RichText::new(if ru {
-                                            "Секрет пока неизвестен: он появится в цепочке, когда получатель заберёт монеты, и кошелёк подхватит его сам."
+                                            "Секрет пока неизвестен: он появится в цепочке, когда партнёр заберёт свои монеты. Кошелёк подхватит его и, если монеты здесь ваши, сам заберёт их, пока Nothings Core запущен."
                                         } else {
-                                            "The secret is not known yet: it appears on the chain when the receiver claims, and the wallet picks it up by itself."
+                                            "The secret is not known yet: it appears on the chain when the partner claims theirs. The wallet picks it up and, if the coins here are yours to claim, claims them by itself while Nothings Core is running."
                                         })
                                         .color(p.muted)
-                                        .size(11.5),
+                                        .size(12.5),
                                     );
                                 }
                             }
@@ -345,7 +369,21 @@ impl App {
             ui.add_space(4.0);
         }
         match act {
-            Some((0 | 1 | 5, text)) => {
+            Some((5, text)) => {
+                ui.ctx().copy_text(text.clone());
+                self.con.copied = Some(text);
+                self.con.secret_copied = Some(std::time::Instant::now());
+                let secs = SECRET_IN_CLIPBOARD.as_secs();
+                self.con.note = Some((
+                    false,
+                    if ru {
+                        format!("Секрет скопирован. Вставьте его только туда, где он нужен для обмена: через {secs} секунд буфер обмена будет очищен.")
+                    } else {
+                        format!("The secret is copied. Paste it only where the swap needs it: the clipboard is cleared in {secs} seconds.")
+                    },
+                ));
+            }
+            Some((0 | 1, text)) => {
                 ui.ctx().copy_text(text.clone());
                 self.con.copied = Some(text);
             }
@@ -413,7 +451,7 @@ impl App {
                 } else {
                     format!("Needs {} signature(s), {} of them yours. The wallet signs its part; you pass the payment text on to the others.", b.need, b.mine)
                 };
-                ui.label(RichText::new(text).color(p.muted).size(11.5));
+                ui.label(RichText::new(text).color(p.muted).size(12.5));
             }
             ui.horizontal(|ui| {
                 if kit::btn(ui, if ru { "Подготовить и подписать" } else { "Prepare and sign" }, Tone::Green, branch.is_some()).clicked() {
@@ -477,14 +515,14 @@ impl App {
             },
             |ui| {
                 kit::pad(ui, |ui| {
-                    ui.label(mono(format!("{}…{}", &key[..32], &key[key.len() - 12..]), 11.5)).on_hover_text(format!("{} {}", key.len(), if ru { "символов" } else { "characters" }));
+                    ui.label(mono(format!("{}…{}", &key[..32], &key[key.len() - 12..]), 12.5)).on_hover_text(format!("{} {}", key.len(), if ru { "символов" } else { "characters" }));
                     ui.label(RichText::new(if ru {
                     "Отправьте его партнёрам, чтобы они включили вас в общий адрес или обмен. Это открытый ключ: потратить им ничего нельзя. В нём две половины, обе устойчивы к квантовому компьютеру: ML-DSA-87 (решётки) и SLH-DSA (только хеш-функция). Подпись нужна от обеих, поэтому взлом одной из них сам по себе ничего не открывает."
                 } else {
                     "Send it to partners so they can put you in a shared address or a swap. It is a public key: nothing can be spent with it. It has two halves, both safe against quantum computers: ML-DSA-87 (lattices) and SLH-DSA (nothing but a hash function). Both must sign, so breaking one of them opens nothing on its own."
                 })
                 .color(p.muted)
-                .size(11.5));
+                .size(12.5));
                 });
             },
         );
@@ -520,7 +558,7 @@ impl App {
                             "The wallet watches its balance and can sign its payments with your key."
                         })
                         .color(p.muted)
-                        .size(11.5),
+                        .size(12.5),
                     );
                 });
             },
@@ -570,7 +608,7 @@ impl App {
                             "Получатель забирает монеты, раскрыв секрет; если не успеет до срока, плательщик забирает их обратно. Два таких контракта с одним секретом — обмен, в котором никто не обманет."
                         }
                     };
-                    ui.label(RichText::new(about).color(p.muted).size(11.5));
+                    ui.label(RichText::new(about).color(p.muted).size(12.5));
                     ui.add_space(4.0);
                     ui.label(caps(ui, if ru { "Название" } else { "Name" }));
                     kit::field(ui, &mut self.con.name, w, "");
@@ -590,7 +628,7 @@ impl App {
                                     (Err(_), false) => "a key is damaged".into(),
                                     (Err(_), true) => "ключ повреждён".into(),
                                 };
-                                ui.label(mono(text, 11.5).color(if total.is_ok() { p.muted } else { p.pink }));
+                                ui.label(mono(text, 12.5).color(if total.is_ok() { p.muted } else { p.pink }));
                             });
                         }
                         Kind::Savings => {
@@ -618,14 +656,14 @@ impl App {
                             };
                             if let Some(secs) = est {
                                 let t = contracts::approx(secs, ru);
-                                ui.label(mono(if ru { format!("{t} от сейчас") } else { format!("{t} from now") }, 11.5).color(p.muted));
+                                ui.label(mono(if ru { format!("{t} от сейчас") } else { format!("{t} from now") }, 12.5).color(p.muted));
                             }
                             let note = if ru {
                                 "«Блоков после прихода» отсчитывается для каждой монеты отдельно; дата сверяется с медианным временем последних 11 блоков, поэтому открывается примерно через час после неё."
                             } else {
                                 "«Blocks after arrival» counts for each coin on its own; a date is checked against the median time of the last 11 blocks, so it opens about an hour after it."
                             };
-                            ui.label(RichText::new(note).color(p.muted).size(11.5));
+                            ui.label(RichText::new(note).color(p.muted).size(12.5));
                         }
                         Kind::Htlc => {
                             let roles = [(true, if ru { "Я плачу" } else { "I pay" }, true), (false, if ru { "Я получаю" } else { "I receive" }, true)];
@@ -637,11 +675,11 @@ impl App {
                             ui.label(caps(ui, if ru { "Срок, блоков" } else { "Timeout, blocks" }));
                             kit::field(ui, &mut self.con.blocks, 120.0, "144");
                             let note = if ru {
-                                "В обмене тот, кто создаёт секрет, ставит срок вдвое длиннее, чем у ответного контракта: так у второй стороны остаётся время забрать свои монеты."
+                                "В обмене тот, кто создаёт секрет, ставит срок вдвое длиннее, чем у ответного контракта: так у второй стороны остаётся время забрать свои монеты. Если секрет создал партнёр, ваш срок должен наступать хотя бы на 36 блоков раньше его срока, иначе Nothings Core откажет. Свой секрет кошелёк сам не раскрывает: проверьте, что партнёр заплатил сколько договорились, и заберите монеты вручную. Монеты, которые вы заплатили, возвращаются сами после срока, пока Nothings Core запущен. Обмен с другим блокчейном возможен, только если там контракт запирается так же: SHA-256 от секрета длиной 32 байта."
                             } else {
-                                "In a swap, whoever makes the secret sets a timeout twice that of the other contract, so the other side has time to claim theirs."
+                                "In a swap, whoever makes the secret sets a timeout twice that of the other contract, so the other side has time to claim theirs. If the partner made the secret, your timeout must come at least 36 blocks before theirs, or Nothings Core refuses. The wallet never reveals a secret it made by itself: check that the partner paid what was agreed, then claim by hand. Coins you paid in come back by themselves after the timeout while Nothings Core is running. A swap with another blockchain works only if its contract locks the same way: SHA-256 of a 32-byte secret."
                             };
-                            ui.label(RichText::new(note).color(p.muted).size(11.5));
+                            ui.label(RichText::new(note).color(p.muted).size(12.5));
                         }
                     }
                     ui.add_space(6.0);
@@ -714,7 +752,7 @@ impl App {
                         ]
                     };
                     for l in lines {
-                        ui.label(RichText::new(l).color(p.muted).size(11.5));
+                        ui.label(RichText::new(l).color(p.muted).size(12.5));
                     }
                 });
             },
@@ -789,17 +827,32 @@ impl App {
                 } else {
                     (format!("{} signature(s) missing", v.missing), p.orange)
                 };
-                ui.label(mono_strong(text, 11.0).color(color));
+                ui.label(mono_strong(text, 12.0).color(color));
             },
             |ui| {
+                // Every coin it spends, whose it is: coins slipped in from this wallet's own
+                // addresses or other contracts must be visible, not only the recipients.
+                let from_rows = v
+                    .inputs
+                    .iter()
+                    .map(|(addr, value, who)| {
+                        let color = if matches!(who, Payee::Mine | Payee::Contract(_)) { p.orange } else { p.muted };
+                        vec![
+                            mono(if narrow { short(addr, 8) } else { addr.clone() }, 12.0).color(color),
+                            RichText::new(contracts::source_text(who, ru)).color(color).size(12.5),
+                            mono(coins(*value), 12.5).color(p.muted),
+                        ]
+                    })
+                    .collect();
+                kit::table(ui, &[col(if ru { "Откуда" } else { "From" }, 3.2, false), col("", 1.6, false), col(if ru { "Сумма" } else { "Amount" }, 1.2, true)], from_rows);
                 let rows = v
                     .outputs
                     .iter()
                     .map(|(addr, value, who)| {
                         let color = if *who == Payee::Other { p.text } else { p.muted };
-                        let mut cells = vec![mono(if narrow { short(addr, 8) } else { addr.clone() }, 11.0).color(color)];
-                        cells.push(RichText::new(contracts::payee_text(who, ru)).color(p.muted).size(11.5));
-                        cells.push(mono(coins(*value), 11.5).color(if *who == Payee::Change { p.muted } else { p.text }));
+                        let mut cells = vec![mono(if narrow { short(addr, 8) } else { addr.clone() }, 12.0).color(color)];
+                        cells.push(RichText::new(contracts::payee_text(who, ru)).color(p.muted).size(12.5));
+                        cells.push(mono(coins(*value), 12.5).color(if *who == Payee::Change { p.muted } else { p.text }));
                         cells
                     })
                     .collect();
@@ -811,7 +864,10 @@ impl App {
                         &[(if ru { "уходит из контракта" } else { "leaves the contract" }, coins(contracts::leaving(&v)), p.text), (if ru { "комиссия" } else { "fee" }, coins(v.fee), p.text)],
                     );
                     if !v.memo.is_empty() {
-                        ui.label(RichText::new(format!("{} {}", if ru { "Заметка:" } else { "Note:" }, v.memo)).color(p.muted).size(11.5));
+                        ui.label(RichText::new(format!("{} {}", if ru { "Заметка:" } else { "Note:" }, v.memo)).color(p.muted).size(12.5));
+                    }
+                    if let Some((en, ru_text)) = v.refusal {
+                        ui.label(RichText::new(format!("{} {}", if ru { "Подписать нельзя:" } else { "Cannot sign:" }, if ru { ru_text } else { en })).color(p.pink).size(12.5));
                     }
                     if !v.on_chain {
                         ui.label(
@@ -821,7 +877,7 @@ impl App {
                                 "Not every coin it spends is on this node's chain: unconfirmed, already spent, or the node is not synced. Check the amounts yourself."
                             })
                             .color(p.orange)
-                            .size(11.5),
+                            .size(12.5),
                         );
                     }
                     ui.label(
@@ -831,11 +887,11 @@ impl App {
                             "Sign only if the recipients and amounts are the ones you agreed to. Your signature covers the fee too."
                         })
                         .color(p.muted)
-                        .size(11.5),
+                        .size(12.5),
                     );
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        if v.missing > 0 && kit::btn(ui, if ru { "Подписать моим ключом" } else { "Sign with my key" }, Tone::Green, true).clicked() {
+                        if v.missing > 0 && v.refusal.is_none() && kit::btn(ui, if ru { "Подписать моим ключом" } else { "Sign with my key" }, Tone::Green, true).clicked() {
                             act = Some(0);
                         }
                         if v.missing == 0 {

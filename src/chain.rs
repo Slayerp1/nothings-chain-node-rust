@@ -298,9 +298,28 @@ pub struct Chain {
     /// Nonblocks on a checked chain of headers leading to `params.assume_valid`: their
     /// signatures are not re-checked (everything else is).
     assumed: HashSet<Hash256>,
-    /// Upgrade vote results per (bit, last hash of the period before), computed once.
-    deploy_cache: Mutex<HashMap<(u8, Hash256), DeploymentState>>,
+    /// Upgrade vote results per (deployment, last hash of the period before), computed
+    /// once. Keyed by the whole deployment, not just its bit: a bit may be used again by
+    /// a later deployment with other heights, and must not inherit the old result.
+    deploy_cache: Mutex<HashMap<(DeployKey, Hash256), DeploymentState>>,
+    /// Lowest height of a nonblock marked invalid while this chain was open (`u64::MAX`:
+    /// none; 0 after a restart, when older marks may exist on disk). Above it, a new
+    /// nonblock or header is checked for an invalid ancestor, not just an invalid parent.
+    lowest_invalid: u64,
+    /// Side-branch hashes already found to have no invalid ancestor (forgotten whenever a
+    /// nonblock is marked invalid), so a long branch is walked once, not once per header.
+    clean_ancestry: Mutex<Lru<Hash256, ()>>,
 }
+
+/// Everything that identifies a deployment: name, bit, start, timeout, threshold.
+type DeployKey = (&'static str, u8, u64, u64, u64);
+
+fn deploy_key(d: &Deployment) -> DeployKey {
+    (d.name, d.bit, d.start, d.timeout, d.threshold)
+}
+
+/// How many side-branch hashes `clean_ancestry` remembers.
+const CLEAN_ANCESTRY_CAP: usize = 200_000;
 
 /// Where a voted rule change stands (BIP 9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,6 +366,8 @@ impl Chain {
             anti_dos: true,
             assumed: HashSet::new(),
             deploy_cache: Mutex::new(HashMap::new()),
+            lowest_invalid: u64::MAX,
+            clean_ancestry: Mutex::new(Lru::new(CLEAN_ANCESTRY_CAP)),
         };
         let _ = now;
         chain.check_structure(genesis, 0).map_err(|_| ChainError::BadGenesis)?;
@@ -498,6 +519,9 @@ impl Chain {
             anti_dos: true,
             assumed: HashSet::new(),
             deploy_cache: Mutex::new(HashMap::new()),
+            // Marks from an earlier run may be on disk: check every side branch.
+            lowest_invalid: 0,
+            clean_ancestry: Mutex::new(Lru::new(CLEAN_ANCESTRY_CAP)),
         })
     }
 
@@ -698,7 +722,7 @@ impl Chain {
         let mut state = DeploymentState::Defined;
         while k > 0 {
             let last = self.ancestor(extra, *parent, k * period - 1)?;
-            if let Some(s) = self.deploy_cache.lock().expect("cache").get(&(d.bit, last)) {
+            if let Some(s) = self.deploy_cache.lock().expect("cache").get(&(deploy_key(d), last)) {
                 state = *s;
                 break;
             }
@@ -729,7 +753,7 @@ impl Chain {
                 DeploymentState::LockedIn => DeploymentState::Active,
                 s => s,
             };
-            self.deploy_cache.lock().expect("cache").insert((d.bit, last), state);
+            self.deploy_cache.lock().expect("cache").insert((deploy_key(d), last), state);
         }
         Ok(state)
     }
@@ -784,6 +808,41 @@ impl Chain {
     /// future limit and the time-warp rule. Headers already stored are taken as they are.
     /// New ones are added to `seen` (so the next run from the same peer can build on them;
     /// after an error it may hold the valid prefix). Returns every header's entry, in order.
+    /// True if `hash` or a nonblock below it on its side branch is marked invalid.
+    /// Only the direct parent used to be checked, so after one child of an invalid
+    /// nonblock had been tried, its siblings could still collect descendants, each
+    /// costing a full reorganisation to find invalid again. Stops at the active chain
+    /// (valid by definition), below the lowest invalid height, or at a hash already
+    /// found clean.
+    fn has_invalid_ancestor(&self, extra: &HashMap<Hash256, EntryData>, hash: &Hash256) -> Result<bool, ChainError> {
+        if self.lowest_invalid == u64::MAX {
+            return Ok(false);
+        }
+        let mut walked = Vec::new();
+        let mut cur = *hash;
+        while let Some(e) = self.entry_in(extra, &cur)? {
+            if e.invalid {
+                return Ok(true);
+            }
+            if e.height < self.lowest_invalid || e.height <= self.height() && self.is_active_checked(&cur)? {
+                break;
+            }
+            if self.clean_ancestry.lock().expect("ancestry cache").get(&cur).is_some() {
+                break;
+            }
+            walked.push(cur);
+            if e.height == 0 {
+                break;
+            }
+            cur = e.prev;
+        }
+        let mut clean = self.clean_ancestry.lock().expect("ancestry cache");
+        for h in walked {
+            clean.put(h, (), 1);
+        }
+        Ok(false)
+    }
+
     pub fn check_headers(&self, headers: &[NonblockHeader], seen: &mut HashMap<Hash256, EntryData>, now: u64) -> Result<Vec<(Hash256, EntryData)>, ChainError> {
         let mut out = Vec::with_capacity(headers.len());
         let Some(first) = headers.first() else { return Ok(out) };
@@ -802,7 +861,7 @@ impl Chain {
                 continue;
             }
             let parent = self.entry_in(seen, &h.prev)?.ok_or(ChainError::Orphan)?;
-            if parent.invalid {
+            if parent.invalid || self.has_invalid_ancestor(seen, &h.prev)? {
                 return Err(ChainError::InvalidParent);
             }
             let height = parent.height + 1;
@@ -920,8 +979,20 @@ impl Chain {
     fn verify_signatures(&self, nonblock: &Nonblock, jobs: &[(usize, usize)], amounts: &[Vec<u64>]) -> bool {
         const PARALLEL_MIN: usize = 32;
         let chain_id = self.params.chain_id;
+        // The input-independent part of each transaction's signature hash, once.
+        let mut parts: Vec<Option<crate::tx::SighashParts>> = vec![None; nonblock.txs.len()];
+        for &(t, _) in jobs {
+            if amounts[t].len() != nonblock.txs[t].inputs.len() {
+                return false;
+            }
+            if parts[t].is_none() {
+                parts[t] = Some(nonblock.txs[t].sighash_parts(&amounts[t]));
+            }
+        }
+        let parts = &parts;
+        let verify = move |t: usize, i: usize| parts[t].as_ref().is_some_and(|p| nonblock.txs[t].verify_input_with(p, i, chain_id));
         if jobs.len() < PARALLEL_MIN {
-            return jobs.iter().all(|&(t, i)| nonblock.txs[t].verify_input(i, chain_id, &amounts[t]));
+            return jobs.iter().all(|&(t, i)| verify(t, i));
         }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 16);
         let chunk = jobs.len().div_ceil(threads);
@@ -934,7 +1005,7 @@ impl Chain {
                         if failed.load(Ordering::Relaxed) {
                             return;
                         }
-                        if !nonblock.txs[t].verify_input(i, chain_id, &amounts[t]) {
+                        if !verify(t, i) {
                             failed.store(true, Ordering::Relaxed);
                             return;
                         }
@@ -1104,7 +1175,7 @@ impl Chain {
             return if e.invalid { Err(ChainError::KnownInvalid) } else { Ok(Outcome::AlreadyKnown) };
         }
         let parent = self.entry(&nonblock.header.prev)?.ok_or(ChainError::Orphan)?;
-        if parent.invalid {
+        if parent.invalid || self.has_invalid_ancestor(&HashMap::new(), &nonblock.header.prev)? {
             return Err(ChainError::InvalidParent);
         }
         let height = parent.height + 1;
@@ -1144,6 +1215,7 @@ impl Chain {
             return Err(ChainError::TooDeep);
         }
         let old: Vec<Hash256> = self.active[(fork_height + 1 - self.base) as usize..].to_vec();
+        let old_tip_work = self.tip.work;
         // Load everything the reorg needs before changing anything, so a
         // missing or corrupt record cannot leave the chain half-switched.
         let mut old_undos = Vec::with_capacity(old.len());
@@ -1171,6 +1243,16 @@ impl Chain {
                     for bad in &branch[i..] {
                         self.backing.mark_invalid(bad)?;
                         self.events.push(ChainEvent::Invalidated(*bad));
+                    }
+                    // Other branches above the bad nonblock are now invalid too; they are
+                    // found by walking up from them (`has_invalid_ancestor`).
+                    let h = self.entry_req(&branch[i])?.height;
+                    self.lowest_invalid = self.lowest_invalid.min(h);
+                    *self.clean_ancestry.lock().expect("ancestry cache") = Lru::new(CLEAN_ANCESTRY_CAP);
+                    // The part of the branch connected so far is valid: if it alone has more
+                    // work than the chain we left, it is the best valid chain, so stay on it.
+                    if i > 0 && self.tip.work > old_tip_work {
+                        return Err(e);
                     }
                 }
                 for _ in 0..i {

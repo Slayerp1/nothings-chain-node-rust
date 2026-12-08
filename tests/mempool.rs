@@ -3,7 +3,7 @@ use common::{Keypair, key, lock, set_pubkey, sig_mut};
 use nothings_chain::chain::{AppliedChange, Chain, Outcome};
 use nothings_chain::genesis;
 use nothings_chain::hash::Hash256;
-use nothings_chain::mempool::{DEFAULT_MIN_FEE_PER_KB, Mempool, MempoolConfig, MempoolError, fee_for};
+use nothings_chain::mempool::{DEFAULT_MIN_FEE_PER_KB, FeeSpeed, Mempool, MempoolConfig, MempoolError, fee_for};
 use nothings_chain::nonblock::{Nonblock, NonblockHeader};
 use nothings_chain::params::Params;
 use nothings_chain::storage::PersistentChain;
@@ -230,6 +230,11 @@ fn the_fee_estimate_stays_at_the_floor_until_the_mempool_outgrows_the_next_nonbl
     cfg.nonblock_bytes = (probe * 2) as usize + 2_000; // a nonblock carries about 2 such transactions
     let mut m = Mempool::new(cfg);
     assert_eq!(m.estimate_fee_rate(1), DEFAULT_MIN_FEE_PER_KB, "empty mempool: the floor");
+    assert_eq!(m.fee_rate_for(FeeSpeed::Slow), DEFAULT_MIN_FEE_PER_KB);
+    assert_eq!(m.fee_rate_for(FeeSpeed::Normal), DEFAULT_MIN_FEE_PER_KB);
+    assert_eq!(m.fee_rate_for(FeeSpeed::Fast), 2 * DEFAULT_MIN_FEE_PER_KB, "fast is ahead even of an empty pool");
+    assert_eq!(m.fee_rate_for(FeeSpeed::Manual(1)), DEFAULT_MIN_FEE_PER_KB, "never below the floor");
+    assert_eq!(m.fee_rate_for(FeeSpeed::Manual(500)), 500);
     let fees = [2_000u64, 4_000, 6_000, 8_000, 10_000]; // rates rising with index
     for (i, fee) in fees.iter().enumerate() {
         let (op, val) = coinbase_op(&b[i]);
@@ -242,6 +247,12 @@ fn the_fee_estimate_stays_at_the_floor_until_the_mempool_outgrows_the_next_nonbl
     assert_eq!(one_block, marginal);
     assert!(m.estimate_fee_rate(3) < one_block || m.estimate_fee_rate(3) == DEFAULT_MIN_FEE_PER_KB, "more patience is never dearer");
     assert_eq!(m.estimate_fee_rate(10), DEFAULT_MIN_FEE_PER_KB, "plenty of room for ten nonblocks: the floor again");
+    let (slow, normal, fast) = (m.fee_rate_for(FeeSpeed::Slow), m.fee_rate_for(FeeSpeed::Normal), m.fee_rate_for(FeeSpeed::Fast));
+    assert!(slow <= normal && normal <= one_block && one_block < fast, "{slow} {normal} {one_block} {fast}");
+    assert_eq!(FeeSpeed::parse("fast"), Some(FeeSpeed::Fast));
+    assert_eq!(FeeSpeed::parse("250"), Some(FeeSpeed::Manual(250)));
+    assert_eq!(FeeSpeed::parse("0"), None);
+    assert_eq!(FeeSpeed::parse("quick"), None);
 }
 
 #[test]

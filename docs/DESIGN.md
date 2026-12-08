@@ -20,7 +20,7 @@ is a known weakness, we deviate on purpose and say so below.
 | Retarget | every 2016 nonblocks, clamp 4x, integer math |
 | Coinbase maturity | 100 nonblocks |
 | Max nonblock size | 8 MB (room for large post-quantum signatures and on-chain messages) |
-| Transaction memo | up to 64 KiB of raw bytes (text or a small image), signed, consensus cap; relay policy default 32 KiB |
+| Transaction memo | up to 64 KiB of raw bytes, signed, consensus cap; relay policy default 32 KiB. A file is `\0NA1`, a flags byte (bit 0: deflate), then varint-length name, media type and note, then the data (inflated size at most 1 MiB) |
 | Max transaction | 1 000 000 bytes |
 | Addresses | Base58Check, 4-byte version, always `Noth...` (54 chars); testnet `Ntst...`, regtest `Nreg...` |
 | Networks | mainnet (port 9000); public testnet (port 19100: mainnet rules but difficulty from 1, 2-minute nonblocks, retarget every 144); regtest (port 19000, one machine). Built-in seeds from `contrib/seeds/<network>.txt` (`src/network.rs`) |
@@ -608,13 +608,19 @@ Policy, not consensus: all of it can change without a fork.
   `Keypair::from_seed(sha256("nothings/wallet/v1/key" || secret || index_le))`, frozen by a
   known-answer test. Address 0 serves receiving, mining and change; further indexes are extra receiving addresses, recorded in `addresses.<net>.txt`. The `nothings`
   binary runs the wallet inside the node process: this DEVIATES from the "wallet outside the
-  node" rule. The phrase is read from its 0600 file only to sign a payment and zeroized
-  afterwards; the node and the miner get only the public address. The phrase file is
-  plaintext at rest (no passphrase yet). The node has no web page: it is driven from the
+  node" rule. The phrase is read from its owner-only file (mode 0600 in a 0700 folder; on
+  Windows a folder access list for the current account and SYSTEM, set with `icacls` at every
+  start, `src/private.rs`) only to sign a payment, and the words, the derived seeds and the
+  ML-DSA private key are wiped from memory afterwards (the SLH-DSA key wipes itself). Every
+  signature is verified before it is used, against fault attacks. The node and the miner get
+  only the public address. The phrase file is plaintext at rest (no passphrase yet). The node has no web page: it is driven from the
   terminal. Commands such as `nothings status` and `send` reach the running node over
   127.0.0.1 on a port of the system's choosing; the node writes that port and a fresh 256-bit
-  key to `<net>/control.cookie` (owner-only), compares keys in constant time and deletes the
-  file on exit. `send` asks the node for a price first and passes the quoted fee back as a
+  key to `<net>/control.cookie` (owner-only) and deletes the file on exit. The key never
+  crosses the socket: a command sends a fresh nonce and SHA-256(domain, key, nonce, command),
+  the node refuses a nonce it has already seen, and it signs its answer the same way, so a
+  program that takes the port of a stopped node cannot pass for it. The whole first line must
+  arrive within 2 s, so idle connections cannot hold the 8 slots. `send` asks the node for a price first and passes the quoted fee back as a
   ceiling, so a fee that rose in between stops the payment. The node remembers its latest
   64 bans with the reason; it logs each one and `nothings peers` lists those in force. The
   test network relaxes the per-peer flood limits (`NodeConfig::for_test_network`): its
@@ -625,8 +631,15 @@ Policy, not consensus: all of it can change without a fork.
 - Contracts (desktop app, `contracts.<net>.txt`): name, policy text and, for a hash lock made
   here or seen revealed on the chain, its secret. The app derives the public key of address 0
   once (from the phrase) to put it in shared addresses, signs a contract payment with
-  `Wallet::sign_pst`, and refuses to open a partially signed transaction whose stated amounts the
-  chain contradicts. `nothings wallet key` prints the same key.
+  `Wallet::sign_pst_from` (only the coins of that one contract: a payment that also spends the
+  wallet's own coins or another contract's is refused), and refuses to open a partially signed
+  transaction whose stated amounts the chain contradicts. Swaps: the chain is searched for a revealed secret from where the contract could first
+  have been used (`scan=` in the file), not just the recent nonblocks; once the secret is public
+  the app claims a swap it receives in, and after the timeout it takes back a swap it paid into,
+  both swept to address 0 in one output. It never reveals a secret it made itself, refuses to
+  watch a swap contract that is not the plain two-way shape with its key in it, and refuses a
+  swap whose refund times leave the side without the secret less than 36 nonblocks.
+  `nothings wallet key` prints the same key.
 - Address format: Base58Check, `Noth...`. HD keys from BIP-39 words derive an ML-DSA-87 seed and the three SLH-DSA seeds (see section 3a); SLIP-0010 Ed25519 keys do not spend.
 - Miner (`src/miner.rs`): template from the mempool, coinbase worth subsidy plus fees with an
   extranonce in its memo, `dry_run` before spending work, midstate SHA-256d search (about 16 MH/s

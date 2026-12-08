@@ -413,6 +413,10 @@ fn read_record(dir: &Path, prefix: &str, magic: [u8; 4], key: &[u8; 8], loc: Loc
     let mut f = File::open(file_path(dir, prefix, loc.file))?;
     let start = loc.offset - RECORD_HEADER;
     f.seek(SeekFrom::Start(start))?;
+    // `loc` comes from the database: a damaged one must not make us allocate gigabytes.
+    if loc.len > MAX_RECORD_BYTES {
+        return Err(corrupt(format!("record of {} bytes in {prefix}{:05}.dat is larger than any record", loc.len, loc.file)));
+    }
     let mut buf = vec![0u8; RECORD_HEADER as usize + loc.len as usize + trailer];
     f.read_exact(&mut buf)?;
     xor_in_place(&mut buf, key, start);
@@ -616,6 +620,33 @@ impl Files {
         m.blk_max = blk_max;
         m.rev_max = rev_max;
         m.pruned_below = pruned_below;
+    }
+
+    /// Delete data files a crash left behind: files pruned in a commit that went through
+    /// just before the process died (their deletion comes after the commit), and old undo
+    /// files from a reindex interrupted between the swap and their deletion. Such files
+    /// are older than every file the database still knows; nothing points into them.
+    /// Data files go only once something was pruned (`pruned_below > 0`): without
+    /// pruning, every file from the first on holds part of the chain.
+    fn remove_leftover_files(&self) -> Result<(), StoreError> {
+        let (blk_min, rev_min, pruned) = {
+            let m = self.meta_r();
+            (m.blk_max.keys().min().copied(), m.rev_max.keys().min().copied(), m.pruned_below > 0)
+        };
+        let mut removed = false;
+        for (prefix, min, allowed) in [("nonblk", blk_min, pruned), ("nonrev", rev_min, true)] {
+            let Some(min) = min.filter(|_| allowed) else { continue };
+            for no in list_files(&self.files, prefix)? {
+                if no < min {
+                    fs::remove_file(file_path(&self.files, prefix, no))?;
+                    removed = true;
+                }
+            }
+        }
+        if removed {
+            sync_dir(&self.files)?;
+        }
+        Ok(())
     }
 
     /// Look an index record up: uncommitted changes, cache, then the database.
@@ -1311,6 +1342,11 @@ pub struct PersistentChain {
     change_limit: usize,
     store: Store,
     files: Arc<Files>,
+    /// Set when a database commit failed. The chain in memory has already moved on and
+    /// the events of that commit are gone, so carrying on would let memory and disk
+    /// drift apart (coins spent in memory coming back after a cache eviction or a
+    /// restart). Every later change is refused; the node must stop and restart.
+    failed: Option<String>,
 }
 
 fn validate_config(params: &Params, cfg: &StoreConfig) -> Result<(), StoreError> {
@@ -1346,7 +1382,7 @@ impl PersistentChain {
                 chain.set_utxo_cache_bytes(cfg.utxo_cache_bytes);
                 chain.set_active_window(cfg.active_window);
                 let events = chain.take_events();
-                let mut pc = Self { chain, changes: Vec::new(), change_limit: 10_000, store, files };
+                let mut pc = Self { chain, changes: Vec::new(), change_limit: 10_000, store, files, failed: None };
                 pc.commit(&events)?;
                 return Ok(pc);
             }
@@ -1357,6 +1393,7 @@ impl PersistentChain {
                 }
                 let (blk_max, rev_max) = store.read_stats()?;
                 files.set_stats(blk_max, rev_max, store.pruned_below()?);
+                files.remove_leftover_files()?;
                 let mut chain = Chain::restore(params, active, base, store.utxo_count()?, store.nonblock_count()?, backing)?;
                 chain.set_utxo_cache_bytes(cfg.utxo_cache_bytes);
                 chain.set_active_window(cfg.active_window);
@@ -1366,7 +1403,7 @@ impl PersistentChain {
         if chain.hash_at(0) != Some(genesis.header.hash()) {
             return Err(StoreError::WrongGenesis);
         }
-        let pc = Self { chain, changes: Vec::new(), change_limit: 10_000, store, files };
+        let pc = Self { chain, changes: Vec::new(), change_limit: 10_000, store, files, failed: None };
         pc.verify_recent(cfg.verify_recent)?;
         Ok(pc)
     }
@@ -1435,7 +1472,7 @@ impl PersistentChain {
             // come in while it was still the weaker one, so the anti-DoS floor stays off.
             chain.set_anti_dos(false);
             let events = chain.take_events();
-            let mut pc = Self { chain, changes: Vec::new(), change_limit: 10_000, store, files };
+            let mut pc = Self { chain, changes: Vec::new(), change_limit: 10_000, store, files, failed: None };
             pc.commit_with(&events, false)?;
 
             // Replay one nonblock at a time (never the whole chain in memory);
@@ -1447,8 +1484,14 @@ impl PersistentChain {
                 for s in pending {
                     let bytes = read_record(&pc.files.files, "nonblk", magic, &pc.files.key, s.loc, 0)?;
                     let nb = Nonblock::decode(&bytes)?;
-                    if let Err(ChainError::Orphan) = pc.chain.accept_nonblock(&nb, u64::MAX) {
-                        deferred.push(s);
+                    match pc.chain.accept_nonblock(&nb, u64::MAX) {
+                        Err(ChainError::Orphan) => deferred.push(s),
+                        // A read or database failure says nothing about the nonblock: skipping
+                        // it would build (and then swap in) a database missing part of the chain.
+                        Err(ChainError::Backing(e)) => return Err(corrupt(format!("reindex stopped: {e}"))),
+                        Err(ChainError::Inconsistent) => return Err(corrupt("reindex stopped: stored data is inconsistent")),
+                        // Anything else is a consensus verdict on that nonblock, as during sync.
+                        _ => {}
                     }
                     let events = pc.chain.take_events();
                     if !events.is_empty() {
@@ -1477,7 +1520,28 @@ impl PersistentChain {
         self.commit_with(events, true)
     }
 
+    /// Refuse to change anything after a failed commit (see `failed`).
+    fn check_not_failed(&self) -> Result<(), StoreError> {
+        match &self.failed {
+            Some(why) => Err(StoreError::Corrupt(format!("an earlier write to the database failed ({why}); restart the node"))),
+            None => Ok(()),
+        }
+    }
+
     fn commit_with(&mut self, events: &[ChainEvent], durable: bool) -> Result<(), StoreError> {
+        self.check_not_failed()?;
+        let result = self.commit_inner(events, durable);
+        if let Err(e) = &result {
+            self.failed = Some(e.to_string());
+        }
+        result
+    }
+
+    fn commit_inner(&mut self, events: &[ChainEvent], durable: bool) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if tests::FAIL_COMMIT.with(|f| f.replace(false)) {
+            return Err(StoreError::Db("injected commit failure".into()));
+        }
         let plan = self.files.plan_prune(self.chain.height())?;
         let dirty = self.files.take_dirty();
         let cm = CommitMeta { pruned_below: self.files.pruned_below(), utxo_count: self.chain.utxo_count(), nonblock_count: self.chain.nonblock_count(), stats: self.files.encoded_stats() };
@@ -1508,7 +1572,7 @@ impl PersistentChain {
             if n == 0 {
                 break;
             }
-            let hash = self.chain.hash_at(h).expect("active height");
+            let hash = self.chain.hash_at(h).ok_or_else(|| corrupt(format!("no active nonblock recorded at height {h}")))?;
             self.files.verify_on_disk(&hash, true)?;
         }
         Ok(())
@@ -1653,6 +1717,7 @@ impl PersistentChain {
     }
 
     pub fn accept_nonblock(&mut self, nb: &Nonblock, now: u64) -> Result<Outcome, AcceptError> {
+        self.check_not_failed()?;
         let result = self.chain.accept_nonblock(nb, now);
         let events = self.chain.take_events();
         // Events always mirror the in-memory state exactly, so commit them even
@@ -1677,6 +1742,7 @@ impl PersistentChain {
     /// are unreferenced, which is harmless). Keep batches to a few thousand
     /// nonblocks: pending UTXO changes are held in memory until the commit.
     pub fn accept_nonblocks(&mut self, nbs: &[Nonblock], now: u64) -> Result<Vec<Result<Outcome, ChainError>>, StoreError> {
+        self.check_not_failed()?;
         self.files.set_defer_sync(true);
         let mut results = Vec::with_capacity(nbs.len());
         let mut events = Vec::new();
@@ -1718,6 +1784,55 @@ impl PersistentChain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Makes the next database commit on this thread fail (fault injection).
+        pub(super) static FAIL_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn after_a_failed_commit_the_chain_refuses_every_change() {
+        let params = Params::regtest();
+        let g = crate::genesis::regtest(&params);
+        let dir = std::env::temp_dir().join(format!("nothings-failcommit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut pc = PersistentChain::open(params.clone(), &dir, &g, g.header.time + 1).unwrap();
+        let mine = |pc: &PersistentChain, h: u64| {
+            let tip = pc.chain().tip_hash();
+            let txs = vec![crate::tx::Transaction::new_coinbase(h, vec![crate::tx::TxOut { value: params.subsidy(h), lock: [1; 32] }])];
+            let mut nb = Nonblock {
+                header: crate::nonblock::NonblockHeader {
+                    version: Nonblock::VERSION,
+                    prev: tip,
+                    merkle_root: [0; 32],
+                    time: g.header.time + h * 600,
+                    bits: pc.chain().next_bits(&tip).unwrap(),
+                    nonce: 0,
+                },
+                txs,
+            };
+            nb.header.merkle_root = nb.compute_merkle_root().unwrap();
+            assert!(nb.mine());
+            nb
+        };
+        let now = g.header.time + 100_000;
+        let b1 = mine(&pc, 1);
+        FAIL_COMMIT.with(|f| f.set(true));
+        assert!(pc.accept_nonblock(&b1, now).is_err(), "the failed commit is reported");
+        // The chain in memory moved on, the disk did not: nothing more may happen.
+        let b2 = mine(&pc, 2);
+        assert!(pc.accept_nonblock(&b2, now).is_err());
+        assert!(pc.accept_nonblocks(&[b2], now).is_err());
+        drop(pc);
+        // After a restart the node starts from what is on disk and goes on.
+        let mut pc = PersistentChain::open(params.clone(), &dir, &g, now).unwrap();
+        assert_eq!(pc.chain().height(), 0);
+        let b1 = mine(&pc, 1);
+        pc.accept_nonblock(&b1, now).unwrap();
+        assert_eq!(pc.chain().height(), 1);
+        drop(pc);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn xor_is_position_aware_and_reversible() {

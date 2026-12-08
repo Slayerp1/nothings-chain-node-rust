@@ -78,6 +78,7 @@ impl Wallet {
     pub fn from_phrase(phrase: &str) -> Result<Wallet, WalletError> {
         let m = Mnemonic::parse_in_normalized(Language::English, phrase.trim()).map_err(|_| WalletError::BadPhrase)?;
         let (entropy, len) = m.to_entropy_array();
+        let entropy = Zeroizing::new(entropy);
         if len != 32 {
             return Err(WalletError::BadPhrase); // only 24-word phrases
         }
@@ -94,7 +95,7 @@ impl Wallet {
         let mut m = Zeroizing::new(KEY_DOMAIN.to_vec());
         m.extend_from_slice(&self.secret[..]);
         m.extend_from_slice(&index.to_le_bytes());
-        Keypair::from_seed(&sha256(&m))
+        Keypair::from_seed(&Zeroizing::new(sha256(&m)))
     }
 
     /// Use addresses `0..count` (at least the first one) when spending.
@@ -185,9 +186,86 @@ impl Wallet {
         plan(coins, &payment)
     }
 
+    /// Lay out a payment of every spendable coin to `to` in one output, the fee taken from
+    /// it: what is left of the wallet goes, nothing comes back as change. Unsigned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_send_all(
+        &self,
+        params: &Params,
+        utxos: &[(OutPoint, UtxoEntry)],
+        reserved: &HashSet<OutPoint>,
+        next_height: u64,
+        to: Hash256,
+        fee_per_kb: u64,
+        dust_limit: u64,
+        memo: &[u8],
+    ) -> Result<Pst, WalletError> {
+        if memo.len() > MAX_MEMO_BYTES {
+            return Err(WalletError::MemoTooLong);
+        }
+        let keys: Vec<Keypair> = (0..self.count).map(|i| self.keypair(i)).collect();
+        let by_lock: HashMap<Hash256, usize> = keys.iter().enumerate().map(|(i, k)| (k.lock(), i)).collect();
+        let mut coins: Vec<Coin> = utxos
+            .iter()
+            .filter(|(op, e)| by_lock.contains_key(&e.out.lock) && !reserved.contains(op) && !(e.coinbase && next_height.saturating_sub(e.height) < params.coinbase_maturity))
+            .map(|(op, e)| Coin { op: *op, value: e.out.value, unlock: TxIn::key(*op, keys[by_lock[&e.out.lock]].public()).unlock })
+            .collect();
+        coins.sort_by(|a, b| a.op.txid.cmp(&b.op.txid).then(a.op.vout.cmp(&b.op.vout)));
+        let have = coins.iter().fold(0u64, |s, c| s.saturating_add(c.value));
+        if coins.is_empty() {
+            return Err(WalletError::Insufficient { have: 0, need: dust_limit.max(1) });
+        }
+        let base = Transaction { version: Transaction::VERSION, inputs: vec![], outputs: vec![TxOut { value: 1, lock: to }], memo: memo.to_vec(), lock_time: 0 }.encode().len();
+        let size = base + coins.iter().map(|c| signed_input_len(&c.unlock)).sum::<usize>() + varint_len(coins.len()) - varint_len(0);
+        if size > MAX_TX_BYTES {
+            return Err(WalletError::TooLarge);
+        }
+        let fee = fee_for(size, fee_per_kb);
+        let amount = have.checked_sub(fee).filter(|a| *a >= dust_limit && *a > 0).ok_or(WalletError::Insufficient { have, need: fee.saturating_add(dust_limit.max(1)) })?;
+        let amounts = coins.iter().map(|c| c.value).collect();
+        let tx = Transaction {
+            version: Transaction::VERSION,
+            inputs: coins.into_iter().map(|c| TxIn { prevout: c.op, unlock: c.unlock }).collect(),
+            outputs: vec![TxOut { value: amount, lock: to }],
+            memo: memo.to_vec(),
+            lock_time: 0,
+        };
+        Ok(Pst { tx, amounts })
+    }
+
     /// Add this wallet's signatures (any address in use) to every input it can sign.
-    /// Returns how many signatures were added.
+    /// Returns how many signatures were added. Only for payments this wallet built itself:
+    /// a payment from someone else goes through `sign_pst_from`, so that coins slipped
+    /// into it from the user's own addresses or other contracts are never signed.
     pub fn sign_pst(&self, pst: &mut Pst, params: &Params) -> usize {
+        self.sign_pst_where(pst, params, |_| true)
+    }
+
+    /// Sign only the inputs that spend from `lock` (one address or one contract).
+    pub fn sign_pst_from(&self, pst: &mut Pst, params: &Params, lock: &Hash256) -> usize {
+        self.sign_pst_where(pst, params, |l| l == lock)
+    }
+
+    /// The distinct locks of the inputs this wallet holds a key for, in input order:
+    /// the plain addresses in use and every policy whose branch lists one of its keys.
+    pub fn signable_locks(&self, pst: &Pst) -> Vec<Hash256> {
+        let publics: Vec<Vec<u8>> = (0..self.count).map(|i| self.public_key(i)).collect();
+        let mut out = Vec::new();
+        for input in &pst.tx.inputs {
+            let ours = match &input.unlock {
+                Unlock::Key { pubkey, .. } => publics.contains(pubkey),
+                Unlock::Policy(p) => p.branch.keys.iter().any(|k| publics.contains(k)),
+                Unlock::Coinbase(_) => false,
+            };
+            if let Some(l) = input.claimed_lock().filter(|l| ours && !out.contains(l)) {
+                out.push(l);
+            }
+        }
+        out
+    }
+
+    fn sign_pst_where(&self, pst: &mut Pst, params: &Params, allowed: impl Fn(&Hash256) -> bool) -> usize {
+        let allowed = |i: &TxIn| i.claimed_lock().is_some_and(|l| allowed(&l));
         let keys: Vec<Keypair> = (0..self.count).map(|i| self.keypair(i)).collect();
         let publics: Vec<Vec<u8>> = keys.iter().map(Keypair::public).collect();
         // Plain inputs first, on every core: an SLH-DSA signature takes a good part of a
@@ -198,16 +276,19 @@ impl Wallet {
             .inputs
             .iter()
             .enumerate()
+            .filter(|(_, input)| allowed(input))
             .filter_map(|(idx, input)| match &input.unlock {
                 Unlock::Key { pubkey, signature } if signature.is_empty() => publics.iter().position(|p| p == pubkey).map(|k| (idx, &keys[k])),
                 _ => None,
             })
             .collect();
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len()).max(1);
-        let (tx, amounts, jobs) = (&pst.tx, &pst.amounts, &jobs);
+        let parts = pst.tx.sighash_parts(&pst.amounts);
+        let (tx, parts, jobs) = (&pst.tx, &parts, &jobs);
         let signed: Vec<(usize, Vec<u8>)> = std::thread::scope(|s| {
-            let workers: Vec<_> =
-                (0..threads).map(|t| s.spawn(move || jobs.iter().skip(t).step_by(threads).map(|(idx, k)| (*idx, k.sign(&tx.sighash(*idx, params.chain_id, amounts)))).collect::<Vec<_>>())).collect();
+            let workers: Vec<_> = (0..threads)
+                .map(|t| s.spawn(move || jobs.iter().skip(t).step_by(threads).map(|(idx, k)| (*idx, k.sign(&tx.sighash_with(parts, *idx, params.chain_id)))).collect::<Vec<_>>()))
+                .collect();
             workers.into_iter().flat_map(|w| w.join().expect("signing thread")).collect()
         });
         let mut added = 0;
@@ -219,6 +300,9 @@ impl Wallet {
         }
         // Policy inputs (shared addresses, savings, swaps): one by one.
         for idx in 0..pst.tx.inputs.len() {
+            if !allowed(&pst.tx.inputs[idx]) {
+                continue;
+            }
             for k in &keys {
                 let before = pst.missing();
                 let pk = k.public();
@@ -239,6 +323,7 @@ impl Wallet {
 }
 
 /// A coin a payment may use, and how it would be opened (unsigned).
+#[derive(Clone)]
 struct Coin {
     op: OutPoint,
     value: u64,
@@ -283,7 +368,12 @@ fn plan(mut coins: Vec<Coin>, payment: &Payment) -> Result<Pst, WalletError> {
     if memo.len() > MAX_MEMO_BYTES {
         return Err(WalletError::MemoTooLong);
     }
-    let have: u64 = coins.iter().map(|c| c.value).sum();
+    // Every sum below stays within the coin supply, so nothing can overflow: a typo'd
+    // amount is "not enough coins", not a crash.
+    let have: u64 = coins.iter().fold(0u64, |s, c| s.saturating_add(c.value));
+    if amount > crate::params::MAX_MONEY {
+        return Err(WalletError::Insufficient { have, need: amount });
+    }
     coins.sort_by(|a, b| b.value.cmp(&a.value).then(a.op.txid.cmp(&b.op.txid)).then(a.op.vout.cmp(&b.op.vout)));
     let base =
         |outputs: usize| Transaction { version: Transaction::VERSION, inputs: vec![], outputs: vec![TxOut { value: 1, lock: change }; outputs], memo: memo.to_vec(), lock_time: 0 }.encode().len();
@@ -298,7 +388,7 @@ fn plan(mut coins: Vec<Coin>, payment: &Payment) -> Result<Pst, WalletError> {
             let need = amount.saturating_add(fee_for(size(chosen.max(1), inputs_len.max(extra), base2), fee_per_kb));
             return Err(WalletError::Insufficient { have, need });
         }
-        sum += coins[chosen].value;
+        sum = sum.saturating_add(coins[chosen].value);
         inputs_len += signed_input_len(&coins[chosen].unlock);
         chosen += 1;
         let size2 = size(chosen, inputs_len, base2);
@@ -306,14 +396,14 @@ fn plan(mut coins: Vec<Coin>, payment: &Payment) -> Result<Pst, WalletError> {
             return Err(WalletError::TooLarge);
         }
         let fee2 = fee_for(size2, fee_per_kb);
-        if sum >= amount + fee2 {
+        if sum >= amount.saturating_add(fee2) {
             let c = sum - amount - fee2;
             if c >= dust_limit {
                 break (fee2, c);
             }
             // Change would be dust: give it to the miners and drop that output.
             let fee1 = fee_for(size(chosen, inputs_len, base1), fee_per_kb);
-            if sum >= amount + fee1 {
+            if sum >= amount.saturating_add(fee1) {
                 break (sum - amount, 0);
             }
         }
@@ -355,20 +445,69 @@ pub fn policy_send(
     dust_limit: u64,
     memo: &[u8],
 ) -> Result<Pst, WalletError> {
+    let coins = policy_coins(params, policy, branch, preimage, utxos, reserved, next_height, mtp)?;
+    plan(coins, &Payment { to, amount, fee_per_kb, dust_limit, memo, change: policy.lock() })
+}
+
+/// Everything `branch` of `policy` can spend now, to `to` in one output, less the fee
+/// (unsigned). Used to finish a swap: what is left in the contract could still be taken
+/// by the other side, so nothing goes back to it.
+#[allow(clippy::too_many_arguments)]
+pub fn policy_sweep(
+    params: &Params,
+    policy: &Policy,
+    branch: usize,
+    preimage: Option<[u8; 32]>,
+    utxos: &[(OutPoint, UtxoEntry)],
+    reserved: &HashSet<OutPoint>,
+    next_height: u64,
+    mtp: u64,
+    to: Hash256,
+    fee_per_kb: u64,
+    dust_limit: u64,
+) -> Result<Pst, WalletError> {
+    let coins = policy_coins(params, policy, branch, preimage, utxos, reserved, next_height, mtp)?;
+    let total = coins.iter().fold(0u64, |s, c| s.saturating_add(c.value));
+    let payment = |amount| Payment { to, amount, fee_per_kb, dust_limit, memo: &[], change: to };
+    // Asking for all of it fails with the fee that taking all of it costs (with room for a
+    // change output that then is not needed): ask again for the rest.
+    match plan(coins.clone(), &payment(total)) {
+        Err(WalletError::Insufficient { need, .. }) => {
+            let fee = need.saturating_sub(total);
+            let amount = total.checked_sub(fee).filter(|a| *a > 0).ok_or(WalletError::Insufficient { have: total, need })?;
+            let pst = plan(coins, &payment(amount))?;
+            debug_assert_eq!(pst.tx.outputs.len(), 1);
+            Ok(pst)
+        }
+        other => other,
+    }
+}
+
+/// The coins of `policy` that `branch` can spend at `next_height`, as unsigned inputs.
+#[allow(clippy::too_many_arguments)]
+fn policy_coins(
+    params: &Params,
+    policy: &Policy,
+    branch: usize,
+    preimage: Option<[u8; 32]>,
+    utxos: &[(OutPoint, UtxoEntry)],
+    reserved: &HashSet<OutPoint>,
+    next_height: u64,
+    mtp: u64,
+) -> Result<Vec<Coin>, WalletError> {
     let b = policy.branches.get(branch).ok_or(WalletError::NoSuchBranch)?;
     if b.hashlock.is_some() != preimage.is_some() || preimage.is_some_and(|p| Some(crate::hash::sha256(&p)) != b.hashlock) {
         return Err(WalletError::WrongSecret);
     }
     let lock = policy.lock();
     let path = policy.path(branch);
-    let coins: Vec<Coin> = utxos
+    Ok(utxos
         .iter()
         .filter(|(op, e)| {
             e.out.lock == lock && !reserved.contains(op) && !(e.coinbase && next_height.saturating_sub(e.height) < params.coinbase_maturity) && branch_ready(b, e.height, next_height, mtp)
         })
         .map(|(op, e)| Coin { op: *op, value: e.out.value, unlock: Unlock::Policy(Box::new(PolicySpend { branch: b.clone(), path: path.clone(), sigs: Vec::new(), preimage })) })
-        .collect();
-    plan(coins, &Payment { to, amount, fee_per_kb, dust_limit, memo, change: lock })
+        .collect())
 }
 
 /// Text form of a public key for a partner (`nothings-key1:...`).

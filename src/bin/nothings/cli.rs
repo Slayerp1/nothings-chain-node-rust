@@ -14,10 +14,15 @@ static COLOR: AtomicBool = AtomicBool::new(false);
 /// or `--no-color`. The classic Windows console shows escape codes as text unless a program
 /// switches them on, so on Windows only terminals known to handle them get colours.
 pub fn init_color(disabled: bool) {
-    let tty = std::io::stdout().is_terminal();
+    let env = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    COLOR.store(understands_escapes() && !disabled && !env("NO_COLOR"), Ordering::Relaxed);
+}
+
+/// The output is an interactive terminal that acts on escape codes.
+pub fn understands_escapes() -> bool {
     let env = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
     let capable = if cfg!(windows) { env("WT_SESSION") || env("TERM") || env("ConEmuANSI") || env("TERM_PROGRAM") } else { !std::env::var("TERM").is_ok_and(|t| t == "dumb") };
-    COLOR.store(tty && capable && !disabled && !env("NO_COLOR"), Ordering::Relaxed);
+    std::io::stdout().is_terminal() && capable
 }
 
 fn paint(code: &str, s: &str) -> String {
@@ -167,6 +172,7 @@ fn help_main() -> String {
             ("wallet new-address", "One more receiving address"),
             ("wallet key", "The public key a partner needs for a shared address"),
             ("wallet phrase", "Show the 24 words (interactive terminal only)"),
+            ("wallet password", "Set, change or remove the password on the wallet file"),
             ("wallet rescan [N]", "After a restore: find coins on the first N addresses"),
             ("balance", "Spendable and maturing coins"),
             ("history [N]", "The last N payments"),
@@ -217,16 +223,25 @@ fn help_node() -> String {
 }
 
 fn help_wallet() -> String {
-    let mut s = format!("{}\n  nothings wallet <new|restore|address|addresses|new-address|key|phrase|rescan [N]>\n\n", bold("Usage"));
+    let mut s = format!("{}\n  nothings wallet <new|restore|address|addresses|new-address|key|phrase|password|rescan [N]>\n\n", bold("Usage"));
     s.push_str("The 24 words are the wallet. They are written to `wallet.phrase` in the data folder,\nreadable by you only, and are shown only in an interactive terminal. Anyone with them can\nspend your coins; without them the coins cannot be recovered.\n\n");
+    s.push_str("A password (asked by `new` and `restore`, or set later with `password`) locks that file\nwith Argon2id and XChaCha20-Poly1305: a copy of the file is no use without it. Commands that\nsign or show the words then ask for it. Forget it and only the 24 words bring the wallet back.\n\n");
     s.push_str("`rescan` reads the chain database directly, so the node must be stopped for it.\n");
     s
 }
 
 fn help_send() -> String {
-    let mut s = format!("{}\n  nothings send ADDRESS AMOUNT [--memo TEXT] [--yes]\n\n", bold("Usage"));
+    let mut s = format!("{}\n  nothings send ADDRESS AMOUNT [--memo TEXT] [--fee SPEED] [--yes]\n\n", bold("Usage"));
     s.push_str("AMOUNT is in coins with up to 8 decimals, for example 1.5. The node prices the payment\nat the current fee rate and shows the total; nothing is sent until you answer y. If the fee\nrises between the question and the answer, the payment is not sent.\n\n");
-    s.push_str(&section("Options", &[("--memo TEXT", "A note stored with the payment, up to 80 bytes, visible to all"), ("--yes", "Do not ask (for scripts); still refuses a higher fee")]));
+    s.push_str(&section(
+        "Options",
+        &[
+            ("--memo TEXT", "A note stored with the payment, up to 80 bytes, visible to all"),
+            ("--fee SPEED", "slow (about 6 nonblocks), normal (about 2; the default), fast (the next one),"),
+            ("", "or a rate in units per 1000 bytes; never below the network's floor"),
+            ("--yes", "Do not ask (for scripts); still refuses a higher fee"),
+        ],
+    ));
     s
 }
 
@@ -245,7 +260,8 @@ pub fn parse_amount(s: &str) -> Option<u64> {
     }
     let w: u64 = if whole.is_empty() { 0 } else { whole.parse().ok()? };
     let f: u64 = format!("{frac:0<8}").parse().ok()?;
-    w.checked_mul(COIN)?.checked_add(f)
+    // More than all coins that can ever exist is a typo, not an amount.
+    w.checked_mul(COIN)?.checked_add(f).filter(|v| *v <= nothings_chain::params::MAX_MONEY)
 }
 
 pub fn hashrate(h: f64) -> String {

@@ -812,7 +812,12 @@ impl Node {
     pub fn submit_nonblock(&self, nb: &Nonblock) -> Result<Outcome, AcceptError> {
         match self.shared.process_nonblocks(std::slice::from_ref(nb), None) {
             Ok(mut v) => v.remove(0).map_err(AcceptError::Chain),
-            Err(e) => Err(AcceptError::Store(crate::storage::StoreError::Corrupt(e))),
+            Err(e) => {
+                // A storage failure is fatal here too: the chain in memory may already
+                // be ahead of the disk, so the node stops rather than mine on.
+                self.shared.fail(e.clone());
+                Err(AcceptError::Store(crate::storage::StoreError::Corrupt(e)))
+            }
         }
     }
 
@@ -822,6 +827,12 @@ impl Node {
 
     pub fn with_chain<R>(&self, f: impl FnOnce(&mut PersistentChain) -> R) -> R {
         f(&mut self.shared.chain.lock().expect("chain"))
+    }
+
+    /// Re-check every waiting payment against the chain and drop what no longer fits.
+    pub fn revalidate_mempool(&self) {
+        let chain = self.shared.chain.lock().expect("chain");
+        self.shared.mempool.lock().expect("mempool").revalidate(chain.chain());
     }
 
     pub fn with_mempool<R>(&self, f: impl FnOnce(&mut Mempool) -> R) -> R {
@@ -873,6 +884,15 @@ impl Node {
 
     pub fn ban(&self, ip: IpAddr) {
         self.shared.ban(ip, "banned by the operator");
+    }
+
+    /// Let an address connect again before its ban runs out (the operator's call).
+    pub fn unban(&self, ip: IpAddr) {
+        self.shared.bans.lock().expect("bans").unban(ip);
+        let now = self.shared.now();
+        for r in self.shared.ban_log.lock().expect("ban log").iter_mut().filter(|r| r.ip == ip) {
+            r.until = r.until.min(now);
+        }
     }
 
     /// The reason the node stopped itself, if a storage error did.
@@ -1498,7 +1518,12 @@ fn handle(shared: &Arc<Shared>, peer: &Arc<Peer>, s: &mut Session, msg: Message,
             if v.protocol != PROTOCOL_VERSION || v.genesis != shared.genesis || v.nonce == shared.nonce {
                 return Err(()); // another network, another protocol, or ourselves: just hang up
             }
-            let dup = shared.peers.lock().expect("peers").values().any(|p| p.id != peer.id && p.nonce.load(Ordering::Relaxed) == v.nonce);
+            // A second connection to the same node (both dialled each other) is closed. The
+            // nonce alone does not prove that: it is sent to every peer, so anyone could
+            // claim an honest node's nonce first and get that node turned away. Only a
+            // connection from the same address counts as the same node.
+            let ip = peer.addr.ip().to_canonical();
+            let dup = shared.peers.lock().expect("peers").values().any(|p| p.id != peer.id && p.nonce.load(Ordering::Relaxed) == v.nonce && p.addr.ip().to_canonical() == ip);
             if dup {
                 return Err(());
             }

@@ -35,6 +35,19 @@ pub fn write_varint(out: &mut Vec<u8>, v: u64) {
     }
 }
 
+/// Room reserved up front for a decoded list is capped at this many bytes. A count
+/// read from untrusted data is only checked against the bytes left, at the smallest
+/// size an item can have on the wire, while the item in memory may be many times
+/// larger (a `Transaction` is 80 bytes plus its heap data). Reserving `n` items at
+/// once could therefore turn an 8 MB message into a 650 MB allocation. Past the cap
+/// the vector grows as items are actually decoded, each of which consumes real bytes.
+pub const MAX_PREALLOC_BYTES: usize = 64 * 1024;
+
+/// An empty vector with room for `n` items, but never more than `MAX_PREALLOC_BYTES`.
+pub fn prealloc<T>(n: usize) -> Vec<T> {
+    Vec::with_capacity(n.min(MAX_PREALLOC_BYTES / std::mem::size_of::<T>().max(1)))
+}
+
 pub struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,

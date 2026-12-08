@@ -9,9 +9,10 @@
 use crate::contracts::{self, Contract, ContractRow};
 use nothings_chain::address;
 use nothings_chain::address::AddressError;
+use nothings_chain::attachment::Attachment;
 use nothings_chain::chain::UtxoEntry;
 use nothings_chain::hash::Hash256;
-use nothings_chain::mempool::{Mempool, MempoolConfig, MempoolError};
+use nothings_chain::mempool::{FeeSpeed, Mempool, MempoolConfig, MempoolError};
 use nothings_chain::miner::Miner;
 use nothings_chain::net::node::{Node, NodeConfig};
 use nothings_chain::network::Network;
@@ -21,15 +22,16 @@ use nothings_chain::pst::PstError;
 use nothings_chain::storage::PersistentChain;
 use nothings_chain::tx::TxError;
 use nothings_chain::tx::{OutPoint, Transaction};
-use nothings_chain::wallet::{Balance, MAX_ADDRESSES, Wallet, WalletError, balance_of};
-use std::collections::{HashSet, VecDeque};
-use std::io::Write;
+use nothings_chain::vault;
+use nothings_chain::wallet::{self, Balance, MAX_ADDRESSES, Wallet, WalletError, balance_of};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -115,37 +117,161 @@ pub fn has_wallet(dir: &Path) -> bool {
     phrase_path(dir).exists() && address_path(dir, "mainnet").exists()
 }
 
-#[cfg(unix)]
+/// A new file only this account can open, on disk before it returns.
 pub(crate) fn private_file(path: &Path, content: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-    f.write_all(content.as_bytes())
-}
-#[cfg(not(unix))]
-pub(crate) fn private_file(path: &Path, content: &str) -> std::io::Result<()> {
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-    f.write_all(content.as_bytes())
+    nothings_chain::private::write_new(path, content.as_bytes())
 }
 
-#[cfg(unix)]
 fn private_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
-}
-#[cfg(not(unix))]
-fn private_dir(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)
+    nothings_chain::private::create_dir(path)
 }
 
-/// Store a wallet: the phrase file (never overwritten) and both public addresses.
-pub fn write_wallet(dir: &Path, w: &Wallet) -> Result<(), String> {
+/// Store a wallet: the phrase file (never overwritten, sealed with `password` if there is
+/// one) and the public addresses.
+pub fn write_wallet(dir: &Path, w: &Wallet, password: Option<&str>) -> Result<(), String> {
     if phrase_path(dir).exists() {
         return Err("a wallet already exists here; refusing to overwrite it".into());
     }
     private_dir(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    // A folder that existed already (picked by the user, or left by an older version) is
+    // closed to other accounts before the phrase goes in.
+    let _ = nothings_chain::private::restrict(dir);
     let phrase = w.phrase();
-    private_file(&phrase_path(dir), &format!("{}\n", *phrase)).map_err(|e| format!("cannot write the phrase file: {e}"))?;
+    let text = file_text(&phrase, password)?;
+    private_file(&phrase_path(dir), &text).map_err(|e| format!("cannot write the phrase file: {e}"))?;
+    if password.is_some() {
+        keep_unlocked(dir, phrase);
+    }
     write_addresses(dir, w)
+}
+
+/// What goes in the phrase file: the words, sealed with `password` when there is one.
+fn file_text(phrase: &str, password: Option<&str>) -> Result<Zeroizing<String>, String> {
+    Ok(Zeroizing::new(match password {
+        Some(pw) => vault::seal(phrase, pw).map_err(|e| e.to_string())?,
+        None => format!("{phrase}\n"),
+    }))
+}
+
+// ───────────── the wallet password ─────────────
+
+/// The words of each unlocked wallet whose file has a password, by folder. They stay in memory
+/// only until that wallet is locked again (by hand, after the idle time, or on exit).
+static UNLOCKED: Mutex<Vec<(PathBuf, Zeroizing<String>)>> = Mutex::new(Vec::new());
+
+fn keep_unlocked(dir: &Path, phrase: Zeroizing<String>) {
+    let mut list = UNLOCKED.lock().unwrap();
+    list.retain(|(d, _)| d != dir);
+    list.push((dir.to_path_buf(), phrase));
+}
+
+fn unlocked_phrase(dir: &Path) -> Option<Zeroizing<String>> {
+    UNLOCKED.lock().unwrap().iter().find(|(d, _)| d == dir).map(|(_, p)| p.clone())
+}
+
+/// Whether the wallet file in `dir` is locked with a password.
+pub fn wallet_sealed(dir: &Path) -> bool {
+    std::fs::read_to_string(phrase_path(dir)).is_ok_and(|t| vault::is_sealed(&t))
+}
+
+/// Whether the wallet can sign: its file has no password, or it was unlocked.
+pub fn is_unlocked(dir: &Path) -> bool {
+    !wallet_sealed(dir) || unlocked_phrase(dir).is_some()
+}
+
+/// The words in the file, opened with `password`.
+fn open_file(dir: &Path, password: &str) -> Result<Zeroizing<String>, PasswordError> {
+    let text = Zeroizing::new(std::fs::read_to_string(phrase_path(dir)).map_err(|e| PasswordError::Io(e.to_string()))?);
+    if !vault::is_sealed(&text) {
+        return Ok(Zeroizing::new(text.trim().to_string()));
+    }
+    vault::open(&text, password).map_err(|e| match e {
+        vault::VaultError::WrongPassword | vault::VaultError::EmptyPassword => PasswordError::Wrong,
+        vault::VaultError::Damaged => PasswordError::Damaged,
+    })
+}
+
+/// Unlock the wallet for signing until `lock_wallet`.
+pub fn unlock(dir: &Path, password: &str) -> Result<(), PasswordError> {
+    let phrase = open_file(dir, password)?;
+    Wallet::from_phrase(&phrase).map_err(|_| PasswordError::Damaged)?;
+    keep_unlocked(dir, phrase);
+    Ok(())
+}
+
+/// Forget the unlocked words of the wallet in `dir`.
+pub fn lock_wallet(dir: &Path) {
+    UNLOCKED.lock().unwrap().retain(|(d, _)| d != dir);
+}
+
+/// Whether `password` opens the wallet file (always true for a file without one).
+pub fn check_password(dir: &Path, password: &str) -> bool {
+    !wallet_sealed(dir) || open_file(dir, password).is_ok()
+}
+
+/// Set, change (`new` is Some) or remove (`new` is None) the password. `current` must open the
+/// file when it has one. The file is replaced in one step.
+pub fn set_password(dir: &Path, current: &str, new: Option<&str>) -> Result<(), PasswordError> {
+    if let Some(pw) = new
+        && pw.chars().count() < vault::MIN_PASSWORD_CHARS
+    {
+        return Err(PasswordError::TooShort);
+    }
+    let phrase = open_file(dir, current)?;
+    let w = Wallet::from_phrase(&phrase).map_err(|_| PasswordError::Damaged)?;
+    let text = file_text(&w.phrase(), new).map_err(PasswordError::Io)?;
+    nothings_chain::private::replace(&phrase_path(dir), text.as_bytes()).map_err(|e| PasswordError::Io(e.to_string()))?;
+    match new {
+        Some(_) => keep_unlocked(dir, phrase),
+        None => lock_wallet(dir),
+    }
+    Ok(())
+}
+
+/// The 24 words, for the owner to see again. Needs the password when the file has one.
+pub fn show_phrase(dir: &Path, password: &str) -> Result<Zeroizing<String>, PasswordError> {
+    let phrase = open_file(dir, password)?;
+    Wallet::from_phrase(&phrase).map_err(|_| PasswordError::Damaged)?;
+    Ok(phrase)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasswordError {
+    Wrong,
+    TooShort,
+    Damaged,
+    Io(String),
+}
+
+impl PasswordError {
+    pub fn text(&self, lang: Lang) -> String {
+        let ru = lang == Lang::Ru;
+        match self {
+            PasswordError::Wrong => {
+                (if ru { "Пароль не подходит. Проверьте раскладку и Caps Lock." } else { "That password is wrong. Check the keyboard layout and Caps Lock." }).into()
+            }
+            PasswordError::TooShort => {
+                if ru {
+                    format!("Пароль слишком короткий: нужно хотя бы {} символов.", vault::MIN_PASSWORD_CHARS)
+                } else {
+                    format!("The password is too short: use at least {} characters.", vault::MIN_PASSWORD_CHARS)
+                }
+            }
+            PasswordError::Damaged => (if ru {
+                "Файл кошелька повреждён или создан более новой версией. Восстановите кошелёк по 24 словам."
+            } else {
+                "The wallet file is damaged or was made by a newer version. Restore the wallet from its 24 words."
+            })
+            .into(),
+            PasswordError::Io(e) => {
+                if ru {
+                    format!("Не удалось прочитать или записать файл кошелька: {e}")
+                } else {
+                    format!("Cannot read or write the wallet file: {e}")
+                }
+            }
+        }
+    }
 }
 
 /// The primary address on every network, next to the phrase (public data).
@@ -153,15 +279,21 @@ fn write_addresses(dir: &Path, w: &Wallet) -> Result<(), String> {
     for kind in Network::ALL {
         let n = network(kind);
         let path = address_path(dir, n.name);
-        let _ = std::fs::remove_file(&path);
-        private_file(&path, &format!("{}\n", w.address(&n.params))).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        nothings_chain::private::replace(&path, format!("{}\n", w.address(&n.params)).as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
     Ok(())
 }
 
+/// The wallet, if it can sign: its file has no password, or it is unlocked.
 pub fn load_wallet(dir: &Path) -> Result<Wallet, String> {
-    let text = zeroize::Zeroizing::new(std::fs::read_to_string(phrase_path(dir)).map_err(|e| format!("no wallet phrase file: {e}"))?);
-    Ok(Wallet::from_phrase(&text).map_err(|e| e.to_string())?.with_addresses(address_count(dir)))
+    wallet_for(dir).map_err(|e| e.text(Lang::En))
+}
+
+/// `load_wallet` with the reason as a `CoreError`.
+pub(crate) fn wallet_for(dir: &Path) -> Result<Wallet, CoreError> {
+    let text = Zeroizing::new(std::fs::read_to_string(phrase_path(dir)).map_err(|e| CoreError::Io(format!("no wallet phrase file: {e}")))?);
+    let phrase = if vault::is_sealed(&text) { unlocked_phrase(dir).ok_or(CoreError::Locked)? } else { text };
+    Ok(Wallet::from_phrase(&phrase).map_err(CoreError::Wallet)?.with_addresses(address_count(dir)))
 }
 
 /// All addresses in use, one per line, primary first: the same file `nothings wallet
@@ -194,8 +326,7 @@ fn write_address_list(dir: &Path, w: &Wallet, count: u32) -> Result<(), String> 
         let n = network(kind);
         let path = address_list_path(dir, n.name);
         let text: String = locks.iter().map(|l| format!("{}\n", address::encode(&n.params, l))).collect();
-        let _ = std::fs::remove_file(&path);
-        private_file(&path, &text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        nothings_chain::private::replace(&path, text.as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
     Ok(())
 }
@@ -239,7 +370,16 @@ pub struct Config {
     pub zoom: f32,
     /// Show the "Getting started" card on the Node tab.
     pub show_intro: bool,
+    /// Lock a wallet that has a password after this many idle minutes; 0 = never.
+    pub lock_minutes: u32,
+    /// Look for new releases on GitHub: None until the owner has answered.
+    pub check_updates: Option<bool>,
+    /// A release the owner chose to skip.
+    pub skip_version: String,
 }
+
+/// Idle times offered for locking the wallet, in minutes (0 = never).
+pub const LOCK_MINUTES: [u32; 5] = [0, 5, 15, 30, 60];
 
 /// Interface scales offered in the settings.
 pub const ZOOMS: [f32; 5] = [0.9, 1.0, 1.1, 1.25, 1.5];
@@ -261,6 +401,9 @@ impl Config {
             listen: String::new(),
             connect: Vec::new(),
             lang: Lang::En,
+            lock_minutes: 15,
+            check_updates: None,
+            skip_version: String::new(),
         };
         let Ok(text) = std::fs::read_to_string(dir.join("nothings-core.conf")) else { return c };
         for line in text.lines() {
@@ -289,6 +432,9 @@ impl Config {
                 }
                 "intro" => c.show_intro = v != "0",
                 "zoom" => c.zoom = v.parse().ok().filter(|z| ZOOMS.contains(z)).unwrap_or(1.0),
+                "lock_minutes" => c.lock_minutes = v.parse().ok().filter(|m| LOCK_MINUTES.contains(m)).unwrap_or(15),
+                "updates" => c.check_updates = Some(v == "1"),
+                "skip_version" => c.skip_version = v.chars().filter(|ch| ch.is_ascii_alphanumeric() || ".-+".contains(*ch)).take(40).collect(),
                 _ => {}
             }
         }
@@ -317,6 +463,13 @@ impl Config {
             }
         );
         s += &format!("zoom={}\nintro={}\nincoming={}\n", self.zoom, u8::from(self.show_intro), u8::from(self.incoming));
+        s += &format!("lock_minutes={}\n", self.lock_minutes);
+        if let Some(u) = self.check_updates {
+            s += &format!("updates={}\n", u8::from(u));
+        }
+        if !self.skip_version.is_empty() {
+            s += &format!("skip_version={}\n", self.skip_version);
+        }
         for c in &self.connect {
             s += &format!("connect={c}\n");
         }
@@ -388,6 +541,8 @@ pub struct ActRow {
     pub amount: u64,
     pub counterparty: String,
     pub memo: String,
+    /// A file sent with the payment.
+    pub attachment: Option<Arc<Attachment>>,
     pub height: Option<u64>,
     pub time: Option<u64>,
     pub confirmations: u64,
@@ -397,13 +552,15 @@ pub struct ActRow {
 #[derive(Default)]
 pub struct Snapshot {
     pub height: u64,
-    pub tip: String,
     pub peers: Vec<(SocketAddr, u64, bool)>,
     pub best_peer_height: u64,
     pub mempool: usize,
     pub spendable: u64,
     pub immature: u64,
-    pub fee_rate: u64,
+    /// Fee rates for slow, normal and fast payments (units per 1000 bytes).
+    pub fee_rates: [u64; 3],
+    /// Addresses banned now: (ip, until, why).
+    pub bans: Vec<(std::net::IpAddr, u64, &'static str)>,
     pub blocks: Vec<BlockRow>,
     pub activity: Vec<ActRow>,
     pub utxos: Vec<UtxoRow>,
@@ -460,7 +617,8 @@ pub fn parse_amount(s: &str) -> Option<u64> {
     }
     let w: u64 = if whole.is_empty() { 0 } else { whole.parse().ok()? };
     let f: u64 = format!("{frac:0<8}").parse().ok()?;
-    w.checked_mul(COIN)?.checked_add(f)
+    // More than all coins that can ever exist is a typo, not an amount.
+    w.checked_mul(COIN)?.checked_add(f).filter(|v| *v <= nothings_chain::params::MAX_MONEY)
 }
 
 pub fn rate_text(h: f64) -> String {
@@ -529,6 +687,22 @@ pub fn set_aside_chain(dir: &Path, kind: Network) -> Result<(), String> {
 pub struct Quote {
     pub pst: nothings_chain::pst::Pst,
     pub fee: u64,
+    /// What the payee gets (with "send all", what is left after the fee).
+    pub amount: u64,
+    /// The fee rate it was priced at, units per 1000 bytes.
+    pub rate: u64,
+}
+
+/// What the owner asked to pay.
+pub struct SendRequest<'a> {
+    pub to: &'a str,
+    /// Ignored when `all` is set.
+    pub amount: &'a str,
+    /// Text, or a file packed by `attachment`.
+    pub memo: &'a [u8],
+    pub speed: FeeSpeed,
+    /// Every spendable coin, the fee taken from the amount.
+    pub all: bool,
 }
 
 /// The port nodes listen on by default.
@@ -549,6 +723,9 @@ impl Core {
         }
         let address = std::fs::read_to_string(address_path(dir, net.name)).map_err(|_| "no wallet address file".to_string())?.trim().to_string();
         let lock = address::decode(&net.params, &address).map_err(|e| format!("bad address file: {e}"))?;
+        // Every start: a folder made by an older version, or picked on a disk whose
+        // permissions let other accounts in, is closed to them (Windows; see `private`).
+        let closed = nothings_chain::private::restrict(dir).err().map(|e| e.to_string());
         let data = dir.join(net.name);
         private_dir(&data).map_err(|e| format!("cannot create {}: {e}", data.display()))?;
         let genesis = kind.genesis();
@@ -600,7 +777,7 @@ impl Core {
                 dir: dir.to_path_buf(),
             };
             let (snap, miner, busy, stop) = (snap.clone(), miner.clone(), busy.clone(), stop.clone());
-            thread::spawn(move || refresh_loop(watch, snap, miner, busy, stop, repaint))
+            thread::spawn(move || refresh_loop(watch, snap, miner, busy, stop, closed, repaint))
         };
         Ok(Core { listen, listen_error, node, net, lock, locks, dir: dir.to_path_buf(), snap, miner, busy, stop, refresher: Some(refresher), started: now(), my_key, contracts, contracts_rev })
     }
@@ -657,7 +834,7 @@ impl Core {
 
     /// Hand out the next address of the wallet and start watching it.
     pub fn new_address(&self) -> Result<String, CoreError> {
-        let wallet = load_wallet(&self.dir).map_err(CoreError::Io)?;
+        let wallet = wallet_for(&self.dir)?;
         let count = address_count(&self.dir);
         if count >= MAX_ADDRESSES {
             return Err(CoreError::TooManyAddresses);
@@ -671,7 +848,7 @@ impl Core {
     /// made earlier are not known yet) and keep every one up to the highest that holds any.
     /// Returns the outputs found and the addresses now in use.
     pub fn rescan(&self, range: u32) -> Result<(usize, u32), CoreError> {
-        let wallet = load_wallet(&self.dir).map_err(CoreError::Io)?;
+        let wallet = wallet_for(&self.dir)?;
         let locks: Vec<Hash256> = (0..range.clamp(1, MAX_ADDRESSES)).map(|i| wallet.lock_at(i)).collect();
         let found = self.node.with_chain(|pc| pc.chain().utxos_for(&locks)).map_err(|e| CoreError::Io(e.to_string()))?;
         let highest = found.iter().filter_map(|(_, e)| locks.iter().position(|l| *l == e.out.lock)).max().unwrap_or(0) as u32;
@@ -683,21 +860,35 @@ impl Core {
 
     /// Lay out and price a payment at the network's current fee rate (nothing is signed or
     /// sent yet; `send_quote` does both).
-    pub fn prepare_send(&self, to: &str, amount: &str, memo: &str) -> Result<Quote, CoreError> {
-        let to = address::decode(&self.net.params, to.trim()).map_err(CoreError::Address)?;
-        let amount = parse_amount(amount).ok_or(CoreError::Amount)?;
-        let wallet = load_wallet(&self.dir).map_err(CoreError::Io)?; // the phrase is in memory only inside this function
+    pub fn prepare_send(&self, r: &SendRequest) -> Result<Quote, CoreError> {
+        let to = address::decode(&self.net.params, r.to.trim()).map_err(CoreError::Address)?;
+        let cfg = MempoolConfig::for_params(&self.net.params);
+        if r.memo.len() > cfg.max_memo_bytes {
+            return Err(CoreError::Wallet(WalletError::MemoTooLong));
+        }
+        let wallet = wallet_for(&self.dir)?; // the keys are in memory only inside this function
         let locks = self.locks.lock().unwrap().clone();
         let (utxos, height) = (my_utxos(&self.node, &locks), self.node.with_chain(|pc| pc.chain().height()));
-        let (rate, dust) = (self.node.with_mempool(|m| m.estimate_fee_rate(1)), MempoolConfig::for_params(&self.net.params).dust_limit);
+        let rate = self.node.with_mempool(|m| m.fee_rate_for(r.speed));
         let reserved = reserved(&self.node, &utxos);
-        let pst = wallet.plan_send(&self.net.params, &utxos, &reserved, height + 1, to, amount, rate, dust, memo.as_bytes()).map_err(CoreError::Wallet)?;
-        Ok(Quote { fee: pst.fee(), pst })
+        let pst = if r.all {
+            wallet.plan_send_all(&self.net.params, &utxos, &reserved, height + 1, to, rate, cfg.dust_limit, r.memo).map_err(CoreError::Wallet)?
+        } else {
+            let amount = parse_amount(r.amount).ok_or(CoreError::Amount)?;
+            wallet.plan_send(&self.net.params, &utxos, &reserved, height + 1, to, amount, rate, cfg.dust_limit, r.memo).map_err(CoreError::Wallet)?
+        };
+        let amount = pst.tx.outputs.iter().filter(|o| o.lock == to).map(|o| o.value).sum();
+        Ok(Quote { fee: pst.fee(), amount, rate, pst })
+    }
+
+    /// Let a banned address connect again.
+    pub fn unban(&self, ip: std::net::IpAddr) {
+        self.node.unban(ip);
     }
 
     /// Sign a reviewed payment (every input on its own core) and send it.
     pub fn send_quote(&self, mut q: Quote) -> Result<String, CoreError> {
-        let wallet = load_wallet(&self.dir).map_err(CoreError::Io)?;
+        let wallet = wallet_for(&self.dir)?;
         wallet.sign_pst(&mut q.pst, &self.net.params);
         self.submit(q.pst.tx)
     }
@@ -737,6 +928,8 @@ pub enum CoreError {
     Contract(&'static str, &'static str),
     Pst(PstError),
     Io(String),
+    /// The wallet file has a password and the wallet is locked.
+    Locked,
 }
 
 impl CoreError {
@@ -755,9 +948,9 @@ impl CoreError {
                 WalletError::MemoTooLong => pick("The note is too long.", "Заметка слишком длинная."),
                 WalletError::Insufficient { have, need } => {
                     if ru {
-                        format!("Не хватает монет: доступно {} NTH, нужно {} NTH с комиссией.", coins(*have), coins(*need))
+                        format!("Не хватает монет: доступно {} NTH, нужно {} NTH с комиссией. Уменьшите сумму, выберите комиссию пониже или отметьте «Отправить всё».", coins(*have), coins(*need))
                     } else {
-                        format!("Not enough spendable coins: {} NTH available, {} NTH needed with the fee.", coins(*have), coins(*need))
+                        format!("Not enough spendable coins: {} NTH available, {} NTH needed with the fee. Lower the amount, pick a lower fee, or tick Send everything.", coins(*have), coins(*need))
                     }
                 }
                 WalletError::TooLarge => pick("The transaction would be too large; send in smaller parts.", "Транзакция получится слишком большой; отправьте частями."),
@@ -778,7 +971,9 @@ impl CoreError {
                         pick("a coin it spends is already spent; wait for the previous payment to confirm", "монета уже потрачена; дождитесь подтверждения прошлого платежа")
                     }
                     MempoolError::Immature => pick("a mined coin is not mature yet", "намайненная монета ещё не созрела"),
-                    MempoolError::FeeTooLow { .. } | MempoolError::MempoolFull => pick("the fee is too low", "слишком низкая комиссия"),
+                    MempoolError::FeeTooLow { .. } | MempoolError::MempoolFull => {
+                        pick("the fee is too low; pick Normal or Fast and send again", "слишком низкая комиссия; выберите «Обычная» или «Быстрая» и отправьте снова")
+                    }
                     MempoolError::Dust => pick("an output is below the minimum", "выход меньше минимальной суммы"),
                     MempoolError::TooLarge | MempoolError::Tx(TxError::TxTooLarge) => pick("it is too large", "она слишком большая"),
                     MempoolError::MemoTooLarge | MempoolError::Tx(TxError::MemoTooLarge) => pick("the note is too long", "заметка слишком длинная"),
@@ -825,6 +1020,7 @@ impl CoreError {
             },
             CoreError::TooManyAddresses => pick("This wallet already uses the largest number of addresses.", "У кошелька уже максимальное число адресов."),
             CoreError::Io(e) => e.clone(),
+            CoreError::Locked => pick("The wallet is locked. Unlock it with its password, then try again.", "Кошелёк заблокирован. Разблокируйте его паролем и повторите."),
         }
     }
 }
@@ -836,9 +1032,14 @@ pub(crate) fn reserved(node: &Node, utxos: &[(OutPoint, UtxoEntry)]) -> HashSet<
 /// How a transaction looks from this wallet: mined, received, sent, or none of the three.
 fn classify(net: &Net, mine: &HashSet<Hash256>, tx: &Transaction) -> Option<ActRow> {
     let mine_out: u64 = tx.outputs.iter().filter(|o| mine.contains(&o.lock)).map(|o| o.value).sum();
-    let memo = String::from_utf8(tx.memo.clone()).ok().filter(|m| !m.is_empty() && m.chars().all(|c| !c.is_control())).unwrap_or_default();
+    let attachment = Attachment::decode(&tx.memo).map(Arc::new);
+    let memo = match &attachment {
+        Some(a) => a.note.clone(),
+        None => nothings_chain::tx::memo_text(&tx.memo).unwrap_or_default(),
+    };
     let txid: String = tx.txid().iter().map(|x| format!("{x:02x}")).collect();
-    let row = |kind, amount, counterparty: String| ActRow { kind, amount, counterparty, memo: memo.clone(), height: None, time: None, confirmations: 0, txid: txid.clone() };
+    let row =
+        |kind, amount, counterparty: String| ActRow { kind, amount, counterparty, memo: memo.clone(), attachment: attachment.clone(), height: None, time: None, confirmations: 0, txid: txid.clone() };
     if tx.is_coinbase() {
         return (mine_out > 0).then(|| row("mined", mine_out, String::new()));
     }
@@ -881,49 +1082,142 @@ struct Watch {
     dir: PathBuf,
 }
 
-/// Rows for the contracts, after picking up any hash-lock secret revealed in the pool or the
-/// recent chain (the other side of a swap claimed its coins: the same secret claims ours).
-fn contract_rows(w: &Watch, height: u64) -> Vec<ContractRow> {
+/// Nonblocks searched for a swap secret in one refresh, while a search is behind.
+const SCAN_CHUNK: u64 = 2_000;
+/// A search that moved on by this many nonblocks is written down (a restart then does not
+/// search them again); smaller steps stay in memory.
+const SCAN_SAVE_STEP: u64 = 1_000;
+
+/// What looking after the contracts did in one refresh.
+struct ContractWatch {
+    rows: Vec<ContractRow>,
+    /// The search for a secret has not reached the tip yet: refresh again soon.
+    behind: bool,
+    settled: Vec<Settled>,
+}
+
+/// A swap finished by the refresh thread: claimed with the public secret, or taken back.
+struct Settled {
+    name: String,
+    claim: bool,
+    result: Result<String, String>,
+}
+
+/// Rows for the contracts, after picking up any hash-lock secret revealed in the pool or on
+/// the chain (the other side of a swap claimed its coins: the same secret claims ours), and
+/// after finishing the swaps that can be finished.
+///
+/// The chain is searched from where each contract could first have been used, not just the
+/// last nonblocks: a wallet that was closed for a week still finds the secret, while there
+/// is time to use it. A long search is done in steps of `SCAN_CHUNK`.
+fn contract_rows(w: &Watch, height: u64) -> ContractWatch {
     let node = &w.node;
     let mut list = w.contracts.lock().unwrap().clone();
     if list.is_empty() {
-        return Vec::new();
+        return ContractWatch { rows: Vec::new(), behind: false, settled: Vec::new() };
     }
-    if list.iter().any(|c| c.hashlock().is_some() && c.secret.is_none()) {
+    let mut behind = false;
+    if let Some(from) = list.iter().filter(|c| c.hashlock().is_some() && c.secret.is_none()).map(|c| c.scan_from).min() {
+        // The last nonblocks are always searched again: a reorganization may have put a
+        // claim into them that was not there before.
+        let from = from.min(height.saturating_sub(ACTIVITY_BLOCKS));
+        let end = height.min(from.saturating_add(SCAN_CHUNK - 1));
+        behind = end < height;
         let mut txs: Vec<Transaction> = node.with_mempool(|m| m.txids().iter().filter_map(|id| m.get(id)).map(|t| Transaction::clone(&t)).collect());
         node.with_chain(|pc| {
             let c = pc.chain();
-            for h in height.saturating_sub(ACTIVITY_BLOCKS)..=height {
+            for h in from..=end {
                 if let Some(nb) = c.hash_at(h).and_then(|hash| c.nonblock(&hash)) {
                     txs.extend(nb.txs.iter().skip(1).cloned());
                 }
             }
         });
         let found = contracts::revealed(&txs);
-        if !found.is_empty() {
-            let mut stored = w.contracts.lock().unwrap();
-            let mut changed = false;
-            for c in stored.iter_mut().filter(|c| c.secret.is_none()) {
-                if let Some(s) = c.hashlock().and_then(|h| found.get(&h)) {
-                    c.secret = Some(*s);
-                    changed = true;
-                }
-            }
-            if changed {
-                let _ = contracts::save(&w.dir, w.net.name, &stored);
-                list = stored.clone();
+        let next = (end + 1).saturating_sub(ACTIVITY_BLOCKS);
+        let mut stored = w.contracts.lock().unwrap();
+        let mut save = false;
+        for c in stored.iter_mut().filter(|c| c.hashlock().is_some() && c.secret.is_none()) {
+            if let Some(s) = c.hashlock().and_then(|h| found.get(&h)) {
+                c.secret = Some(*s);
+                c.public = true;
+                save = true;
+            } else if c.scan_from <= end + 1 && next > c.scan_from {
+                save |= behind || next - c.scan_from >= SCAN_SAVE_STEP;
+                c.scan_from = next;
             }
         }
+        if save {
+            let _ = contracts::save(&w.dir, w.net.name, &stored);
+        }
+        list = stored.clone();
     }
     let clocks: Vec<Hash256> = list.iter().map(|c| c.policy.lock()).collect();
     let u = my_utxos(node, &clocks);
-    let held = reserved(node, &u);
+    let mut held = reserved(node, &u);
     let mtp = node.with_chain(|pc| pc.chain().median_time_past(&pc.chain().tip_hash()).unwrap_or(0));
+    let settled = settle_swaps(w, &list, &u, &held, height, mtp);
+    if settled.iter().any(|s| s.result.is_ok()) {
+        held = reserved(node, &u);
+    }
     let key = w.my_key.lock().unwrap().clone();
-    contracts::rows(&list, &w.net, key.as_deref(), &u, &held, height + 1, mtp)
+    ContractWatch { rows: contracts::rows(&list, &w.net, key.as_deref(), &u, &held, height + 1, mtp), behind, settled }
 }
 
-fn refresh_loop(w: Watch, snap: Arc<Mutex<Snapshot>>, miner: Arc<Mutex<Option<Miner>>>, busy: Arc<AtomicBool>, stop: Arc<AtomicBool>, repaint: impl Fn()) {
+/// Finish swaps without the owner: claim the coins of a swap contract this wallet receives
+/// in once its secret is public (the other side already used it on its own contract, so
+/// claiming gives nothing away), and take back the coins of one it paid into once the
+/// refund time has come. Everything goes to the wallet's first address in one output.
+///
+/// A secret this wallet made itself is never used here: revealing it lets the partner take
+/// our side, so the owner first checks that the partner paid what was agreed and then
+/// claims by hand. Each refresh tries again while the coins are unspent, so a claim that a
+/// reorganization dropped is made again.
+fn settle_swaps(w: &Watch, list: &[Contract], u: &[(OutPoint, UtxoEntry)], held: &HashSet<OutPoint>, height: u64, mtp: u64) -> Vec<Settled> {
+    let params = &w.net.params;
+    let next = height + 1;
+    let ready = |lock: &Hash256, b: &nothings_chain::policy::Branch| {
+        u.iter().any(|(op, e)| e.out.lock == *lock && !held.contains(op) && !(e.coinbase && next.saturating_sub(e.height) < params.coinbase_maturity) && wallet::branch_ready(b, e.height, next, mtp))
+    };
+    // (contract, branch, secret, receiver or refund key, claim?)
+    let mut todo = Vec::new();
+    for c in list {
+        let Some(h) = contracts::htlc_parts(&c.policy) else { continue };
+        let lock = c.policy.lock();
+        if let (Some(secret), true) = (c.secret, c.public)
+            && ready(&lock, &c.policy.branches[0])
+        {
+            todo.push((c, 0, Some(secret), h.receiver.to_vec(), true));
+        }
+        if ready(&lock, &c.policy.branches[1]) {
+            todo.push((c, 1, None, h.refund.to_vec(), false));
+        }
+    }
+    if todo.is_empty() {
+        return Vec::new();
+    }
+    let Ok(keys) = load_wallet(&w.dir) else { return Vec::new() };
+    let me = keys.public_key(0);
+    w.my_key.lock().unwrap().get_or_insert_with(|| me.clone());
+    let to = w.locks.lock().unwrap()[0];
+    let rate = w.node.with_mempool(|m| m.estimate_fee_rate(1));
+    let dust = MempoolConfig::for_params(params).dust_limit;
+    todo.into_iter()
+        .filter(|t| t.3 == me)
+        .map(|(c, branch, secret, _, claim)| {
+            let lock = c.policy.lock();
+            let result = wallet::policy_sweep(params, &c.policy, branch, secret, u, held, next, mtp, to, rate, dust)
+                .map_err(|e| e.to_string())
+                .and_then(|mut pst| {
+                    keys.sign_pst_from(&mut pst, params, &lock);
+                    pst.finish(params.chain_id).map_err(|e| e.to_string())
+                })
+                .and_then(|tx| w.node.submit_tx(tx).map(|a| a.txid.iter().map(|x| format!("{x:02x}")).collect()).map_err(|e| e.to_string()));
+            Settled { name: c.name.clone(), claim, result }
+        })
+        .collect()
+}
+
+fn refresh_loop(w: Watch, snap: Arc<Mutex<Snapshot>>, miner: Arc<Mutex<Option<Miner>>>, busy: Arc<AtomicBool>, stop: Arc<AtomicBool>, not_closed: Option<String>, repaint: impl Fn()) {
     let (node, net, locks) = (w.node.clone(), w.net.clone(), w.locks.clone());
     let mut cache: Option<WalletCache> = None;
     let mut blocks: Vec<BlockRow> = Vec::new();
@@ -935,12 +1229,24 @@ fn refresh_loop(w: Watch, snap: Arc<Mutex<Snapshot>>, miner: Arc<Mutex<Option<Mi
     let mut seen_height: Option<u64> = None;
     let mut seen_peers: HashSet<SocketAddr> = HashSet::new();
     let (mut was_mining, mut seen_stale, mut was_fatal) = (false, 0u64, false);
+    // A swap secret search that is behind, and the last failure to finish each swap (said
+    // once, not on every refresh).
+    let mut scan_behind = false;
+    let mut settle_failed: HashMap<String, String> = HashMap::new();
     let write = |log: &mut VecDeque<LogLine>, kind, text: String, ru: String| {
         log.push_back(LogLine { time: now(), kind, text, ru });
         while log.len() > LOG_LINES {
             log.pop_front();
         }
     };
+    if let Some(e) = not_closed {
+        write(
+            &mut log,
+            LogKind::Warn,
+            format!("{e}: other accounts on this computer may be able to read the wallet phrase in {}", w.dir.display()),
+            format!("{e}: другие учётные записи этого компьютера могут прочитать фразу кошелька в {}", w.dir.display()),
+        );
+    }
     while !stop.load(Ordering::Relaxed) {
         let (tip, height, bits) = node.with_chain(|pc| {
             let c = pc.chain();
@@ -955,7 +1261,7 @@ fn refresh_loop(w: Watch, snap: Arc<Mutex<Snapshot>>, miner: Arc<Mutex<Option<Mi
         // or the address list changed.
         let rev = w.contracts_rev.load(Ordering::SeqCst);
         let key_known = w.my_key.lock().unwrap().is_some();
-        let stale = !matches!(&cache, Some(c) if c.tip == tip && c.pool == pool && c.addresses == my_locks.len() && c.contracts_rev == rev && c.key_known == key_known);
+        let stale = scan_behind || !matches!(&cache, Some(c) if c.tip == tip && c.pool == pool && c.addresses == my_locks.len() && c.contracts_rev == rev && c.key_known == key_known);
         if stale {
             let u = my_utxos(&node, &my_locks);
             let held = reserved(&node, &u);
@@ -1013,7 +1319,27 @@ fn refresh_loop(w: Watch, snap: Arc<Mutex<Snapshot>>, miner: Arc<Mutex<Option<Mi
                     }
                 }
             });
-            let contracts = contract_rows(&w, height);
+            let ContractWatch { rows: contracts, behind, settled } = contract_rows(&w, height);
+            scan_behind = behind;
+            for s in settled {
+                let (what_en, what_ru) = if s.claim { ("claimed the swap", "обмен получен") } else { ("took back the swap", "обмен возвращён") };
+                match s.result {
+                    Ok(txid) => {
+                        settle_failed.remove(&s.name);
+                        write(&mut log, LogKind::Info, format!("{what_en} «{}»: transaction {txid}", s.name), format!("{what_ru} «{}»: транзакция {txid}", s.name));
+                    }
+                    Err(e) if settle_failed.get(&s.name) != Some(&e) => {
+                        let (en, ru) = if s.claim {
+                            ("cannot claim the swap", "не удаётся получить обмен")
+                        } else {
+                            ("cannot take back the swap", "не удаётся вернуть обмен")
+                        };
+                        write(&mut log, LogKind::Warn, format!("{en} «{}»: {e}", s.name), format!("{ru} «{}»: {e}", s.name));
+                        settle_failed.insert(s.name, e);
+                    }
+                    Err(_) => {}
+                }
+            }
             let unknown_votes = node.with_chain(|pc| pc.chain().unknown_votes(100));
             cache = Some(WalletCache {
                 tip,
@@ -1123,13 +1449,18 @@ fn refresh_loop(w: Watch, snap: Arc<Mutex<Snapshot>>, miner: Arc<Mutex<Option<Mi
         let WalletCache { balance: bal, activity: rows, utxos: utxo_rows, by_address: addr_rows, contracts, unknown_votes, .. } = cache.as_ref().expect("cache filled above");
         let s = Snapshot {
             height,
-            tip: hex8(&tip),
             best_peer_height: peers.iter().map(|p| p.1).max().unwrap_or(0),
             peers,
             mempool: pool,
             spendable: bal.spendable,
             immature: bal.immature,
-            fee_rate: node.with_mempool(|m| m.estimate_fee_rate(1)),
+            fee_rates: node.with_mempool(|m| [m.fee_rate_for(FeeSpeed::Slow), m.fee_rate_for(FeeSpeed::Normal), m.fee_rate_for(FeeSpeed::Fast)]),
+            bans: {
+                let t = now();
+                let mut b: Vec<_> = node.recent_bans().into_iter().filter(|b| b.until > t).map(|b| (b.ip, b.until, b.why)).collect();
+                b.dedup_by_key(|x| x.0);
+                b
+            },
             blocks: blocks.clone(),
             activity: rows
                 .iter()
@@ -1138,6 +1469,7 @@ fn refresh_loop(w: Watch, snap: Arc<Mutex<Snapshot>>, miner: Arc<Mutex<Option<Mi
                     amount: r.amount,
                     counterparty: r.counterparty.clone(),
                     memo: r.memo.clone(),
+                    attachment: r.attachment.clone(),
                     height: r.height,
                     time: r.time,
                     confirmations: r.confirmations,
@@ -1195,7 +1527,7 @@ mod tests {
         assert!(e.text(Lang::Ru).starts_with("Адрес: неверный адрес"));
         assert!(e.text(Lang::En).starts_with("Address: not a valid address"));
         let short = CoreError::Wallet(WalletError::Insufficient { have: COIN, need: 2 * COIN });
-        assert_eq!(short.text(Lang::Ru), "Не хватает монет: доступно 1 NTH, нужно 2 NTH с комиссией.");
+        assert!(short.text(Lang::Ru).starts_with("Не хватает монет: доступно 1 NTH, нужно 2 NTH с комиссией."));
     }
 
     #[test]
@@ -1207,9 +1539,234 @@ mod tests {
         c.zoom = 1.25;
         c.show_intro = false;
         c.lang = Lang::Ru;
+        assert_eq!((c.lock_minutes, c.check_updates), (15, None), "updates are asked about, not assumed");
+        c.lock_minutes = 5;
+        c.check_updates = Some(true);
+        c.skip_version = "0.3.0".into();
         c.save(dir.path());
         let back = Config::load(dir.path());
         assert_eq!(back.zoom, 1.25);
         assert_eq!((back.theme, back.zoom, back.show_intro, back.lang), (Theme::Light, 1.25, false, Lang::Ru));
+        assert_eq!((back.lock_minutes, back.check_updates, back.skip_version.as_str()), (5, Some(true), "0.3.0"));
+    }
+
+    #[test]
+    fn a_password_locks_the_wallet_file_and_the_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, phrase) = Wallet::generate();
+        write_wallet(dir.path(), &w, Some("long enough pw")).unwrap();
+        let file = std::fs::read_to_string(phrase_path(dir.path())).unwrap();
+        assert!(vault::is_sealed(&file) && !file.contains(phrase.split(' ').next().unwrap()));
+        assert!(wallet_sealed(dir.path()));
+        // Made with a password: unlocked until locked.
+        assert!(is_unlocked(dir.path()));
+        lock_wallet(dir.path());
+        assert!(!is_unlocked(dir.path()));
+        assert!(matches!(wallet_for(dir.path()), Err(CoreError::Locked)));
+        assert_eq!(unlock(dir.path(), "wrong password"), Err(PasswordError::Wrong));
+        unlock(dir.path(), "long enough pw").unwrap();
+        assert_eq!(wallet_for(dir.path()).unwrap().address(&network(Network::Regtest).params), w.address(&network(Network::Regtest).params));
+        assert!(check_password(dir.path(), "long enough pw") && !check_password(dir.path(), "nope"));
+        assert_eq!(*show_phrase(dir.path(), "long enough pw").unwrap(), *phrase);
+        // Change it, then take it off.
+        assert_eq!(set_password(dir.path(), "long enough pw", Some("short")), Err(PasswordError::TooShort));
+        assert_eq!(set_password(dir.path(), "wrong password", Some("another one!")), Err(PasswordError::Wrong));
+        set_password(dir.path(), "long enough pw", Some("another one!")).unwrap();
+        assert!(!check_password(dir.path(), "long enough pw") && check_password(dir.path(), "another one!"));
+        set_password(dir.path(), "another one!", None).unwrap();
+        assert!(!wallet_sealed(dir.path()) && is_unlocked(dir.path()));
+        assert_eq!(std::fs::read_to_string(phrase_path(dir.path())).unwrap().trim(), phrase.as_str());
+        lock_wallet(dir.path());
+    }
+
+    /// Mine a nonblock on the node's tip: the coinbase pays `outs` (the rest to nobody).
+    fn mine_on(core: &Core, outs: &[(Hash256, u64)], txs: Vec<Transaction>) {
+        use nothings_chain::nonblock::{Nonblock, NonblockHeader};
+        use nothings_chain::tx::TxOut;
+        let (prev, height, bits, time) = core.node.with_chain(|pc| {
+            let c = pc.chain();
+            let tip = c.tip_hash();
+            (tip, c.height() + 1, c.next_bits(&tip).unwrap(), c.nonblock(&tip).unwrap().header.time + c.params.target_spacing_secs)
+        });
+        let outputs = if outs.is_empty() { vec![TxOut { value: 1, lock: [0xee; 32] }] } else { outs.iter().map(|(lock, value)| TxOut { value: *value, lock: *lock }).collect() };
+        let mut all = vec![Transaction::new_coinbase(height, outputs)];
+        all.extend(txs);
+        let mut b = Nonblock { header: NonblockHeader { version: Nonblock::VERSION, prev, merkle_root: [0; 32], time, bits, nonce: 0 }, txs: all };
+        b.header.merkle_root = b.compute_merkle_root().unwrap();
+        assert!(b.mine());
+        core.node.submit_nonblock(&b).unwrap();
+    }
+
+    fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed() < Duration::from_secs(60), "timed out waiting: {what}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A payment carries a picture at the fast fee, the receiver's activity shows the file,
+    /// and "send everything" leaves the wallet empty. A locked wallet signs nothing.
+    #[test]
+    fn a_payment_carries_a_file_and_send_all_empties_the_wallet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (me, _) = Wallet::generate();
+        write_wallet(dir.path(), &me, Some("a good password")).unwrap();
+        let mut cfg = Config::load(dir.path());
+        cfg.incoming = false;
+        cfg.connect.clear();
+        let core = Core::start(dir.path(), Network::Regtest, &cfg, || {}).unwrap();
+        let params = core.net.params.clone();
+        // Two coins to the wallet, matured.
+        let v = params.subsidy(1) / 2;
+        mine_on(&core, &[(me.lock(), v), (me.lock(), v)], vec![]);
+        for _ in 0..params.coinbase_maturity {
+            mine_on(&core, &[], vec![]);
+        }
+        wait_for("the coins", || core.snap.lock().unwrap().spendable == 2 * v);
+
+        // A picture to ourselves (the second address), at the fast fee.
+        let second = core.new_address().unwrap();
+        let png = {
+            let img = image::RgbImage::from_fn(900, 600, |x, y| image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x * y) % 239) as u8]));
+            let mut out = Vec::new();
+            image::DynamicImage::ImageRgb8(img).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+            out
+        };
+        let packed = crate::files::pack_bytes("photo.png", png, "look").unwrap();
+        let fast = core.prepare_send(&SendRequest { to: &second, amount: "1", memo: &packed.memo, speed: FeeSpeed::Fast, all: false }).unwrap();
+        let normal = core.prepare_send(&SendRequest { to: &second, amount: "1", memo: &packed.memo, speed: FeeSpeed::Normal, all: false }).unwrap();
+        assert!(fast.rate > normal.rate && fast.fee > normal.fee, "fast pays more: {} vs {}", fast.fee, normal.fee);
+        assert_eq!(fast.amount, COIN);
+        // Locked: nothing is signed.
+        lock_wallet(dir.path());
+        assert!(matches!(core.send_quote(fast), Err(CoreError::Locked)));
+        unlock(dir.path(), "a good password").unwrap();
+        let q = core.prepare_send(&SendRequest { to: &second, amount: "1", memo: &packed.memo, speed: FeeSpeed::Fast, all: false }).unwrap();
+        core.send_quote(q).unwrap();
+        wait_for("the payment in the pool", || core.node.with_mempool(|m| m.len()) == 1);
+        let tx = core.node.with_mempool(|m| m.txids().into_iter().filter_map(|id| m.get(&id)).next().unwrap());
+        mine_on(&core, &[], vec![(*tx).clone()]);
+        wait_for("the file in the activity", || core.snap.lock().unwrap().activity.iter().any(|r| r.attachment.as_ref().is_some_and(|a| a.name == "photo.jpg" && a.note == "look")));
+
+        // Everything, to a stranger.
+        let stranger = address::encode(&params, &[7; 32]);
+        let all = core.prepare_send(&SendRequest { to: &stranger, amount: "", memo: b"", speed: FeeSpeed::Normal, all: true }).unwrap();
+        assert_eq!(all.pst.tx.outputs.len(), 1);
+        let spendable = core.snap.lock().unwrap().spendable;
+        assert_eq!(all.amount + all.fee, spendable, "nothing is left behind");
+        core.send_quote(all).unwrap();
+        lock_wallet(dir.path());
+    }
+
+    /// A swap finishes by itself: the receiver's coins are claimed once the partner has used
+    /// the secret, even 200 nonblocks back (past the window the activity list looks at),
+    /// and the payer's coins come back after the timeout. A secret this wallet made itself
+    /// is never revealed without the owner.
+    #[test]
+    fn swaps_finish_by_themselves_but_never_reveal_our_own_secret() {
+        use nothings_chain::hash::sha256;
+        use nothings_chain::policy::Policy;
+        let dir = tempfile::tempdir().unwrap();
+        let (me, _) = Wallet::generate();
+        write_wallet(dir.path(), &me, None).unwrap();
+        let (partner, _) = Wallet::generate();
+        let mut cfg = Config::load(dir.path());
+        cfg.incoming = false;
+        cfg.connect.clear();
+        let core = Core::start(dir.path(), Network::Regtest, &cfg, || {}).unwrap();
+        let params = core.net.params.clone();
+        let (my_key, their_key) = (me.public_key(0), partner.public_key(0));
+
+        // Our own swap, with a secret made here, that the partner funds.
+        let own_addr = core.create_htlc("own", false, &wallet::key_to_text(&their_key), "", "5000").unwrap();
+        let own = address::decode(&params, &own_addr).unwrap();
+        // The partner's side of a swap: they claim with the secret, which shows it to us.
+        let secret = [5u8; 32];
+        let theirs = Policy::htlc(sha256(&secret), their_key.clone(), my_key.clone(), 9_000).unwrap();
+        // Our side of that swap, which they funded: ours to claim once the secret is out.
+        let ours = Policy::htlc(sha256(&secret), my_key.clone(), their_key.clone(), 10_000).unwrap();
+        // A swap we paid into whose partner never claimed: ours again from height 150.
+        let lapsed = Policy::htlc(sha256(&[6u8; 32]), their_key.clone(), my_key.clone(), 150).unwrap();
+        let v = params.subsidy(1) / 5;
+        mine_on(&core, &[(theirs.lock(), v), (ours.lock(), v), (lapsed.lock(), v), (own, v)], vec![]);
+        for _ in 0..params.coinbase_maturity {
+            mine_on(&core, &[], vec![]);
+        }
+
+        // The partner claims their side, revealing the secret...
+        let utxos = my_utxos(&core.node, &[theirs.lock()]);
+        let next = core.node.with_chain(|pc| pc.chain().height()) + 1;
+        let mut pst = wallet::policy_sweep(&params, &theirs, 0, Some(secret), &utxos, &HashSet::new(), next, 0, partner.lock(), 100_000, 1_000).unwrap();
+        assert_eq!(partner.sign_pst_from(&mut pst, &params, &theirs.lock()), 1);
+        mine_on(&core, &[], vec![pst.finish(params.chain_id).unwrap()]);
+        // ...long before this wallet hears of the swap.
+        for _ in 0..200 {
+            mine_on(&core, &[], vec![]);
+        }
+        assert!(core.node.with_chain(|pc| pc.chain().height()) > 150, "the refund time has come");
+        core.import_contract("ours", &wallet::policy_to_text(&ours)).unwrap();
+        core.import_contract("lapsed", &wallet::policy_to_text(&lapsed)).unwrap();
+
+        let spent_to_me = |lock: Hash256| {
+            let coins = my_utxos(&core.node, &[lock]);
+            core.node.with_mempool(|m| coins.iter().any(|(op, _)| m.spender_of(op).and_then(|id| m.get(&id)).is_some_and(|tx| tx.outputs.len() == 1 && tx.outputs[0].lock == me.lock())))
+        };
+        wait_for("the claim with the public secret", || spent_to_me(ours.lock()));
+        wait_for("the refund after the timeout", || spent_to_me(lapsed.lock()));
+        let c = core.contracts().into_iter().find(|c| c.name == "ours").unwrap();
+        assert_eq!((c.secret, c.public), (Some(secret), true), "the secret was found 200 nonblocks back");
+
+        // Our own secret stays ours: a few more refreshes, and the coin is still untouched.
+        for _ in 0..3 {
+            mine_on(&core, &[], vec![]);
+            thread::sleep(Duration::from_millis(1_200));
+        }
+        let own_coin = my_utxos(&core.node, &[own]);
+        assert_eq!(own_coin.len(), 1);
+        assert!(core.node.with_mempool(|m| m.spender_of(&own_coin[0].0).is_none()), "a secret this wallet made is not revealed by itself");
+        let own_contract = core.contracts().into_iter().find(|c| c.name == "own").unwrap();
+        assert!(own_contract.secret.is_some() && !own_contract.public);
+    }
+
+    /// The side without the secret must be able to take back its coins well before the
+    /// partner can: otherwise the partner claims at the last moment and takes both sides.
+    #[test]
+    fn a_swap_with_unsafe_refund_times_is_refused() {
+        use nothings_chain::hash::sha256;
+        use nothings_chain::policy::Policy;
+        let dir = tempfile::tempdir().unwrap();
+        let (me, _) = Wallet::generate();
+        write_wallet(dir.path(), &me, None).unwrap();
+        let (partner, _) = Wallet::generate();
+        let mut cfg = Config::load(dir.path());
+        cfg.incoming = false;
+        cfg.connect.clear();
+        let core = Core::start(dir.path(), Network::Regtest, &cfg, || {}).unwrap();
+        let hash = sha256(&[8u8; 32]);
+        let (my_key, their_key) = (me.public_key(0), partner.public_key(0));
+        let hash_hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        let partner_text = wallet::key_to_text(&their_key);
+
+        // The partner made the secret and funds a contract for us that they take back at
+        // height 100: our side must come back to us at height 64 at the latest.
+        let theirs = Policy::htlc(hash, my_key.clone(), their_key.clone(), 100).unwrap();
+        core.import_contract("theirs", &wallet::policy_to_text(&theirs)).unwrap();
+        assert!(core.create_htlc("mine", true, &partner_text, &hash_hex, "99").is_err(), "our refund after theirs");
+        assert!(core.create_htlc("mine", true, &partner_text, &hash_hex, "70").is_err(), "less than 36 blocks apart");
+        core.create_htlc("mine", true, &partner_text, &hash_hex, "60").unwrap();
+
+        // The same check when our side is in the list first.
+        let hash2 = sha256(&[9u8; 32]);
+        let hash2_hex: String = hash2.iter().map(|b| format!("{b:02x}")).collect();
+        core.create_htlc("mine 2", true, &partner_text, &hash2_hex, "99").unwrap();
+        let late = Policy::htlc(hash2, my_key.clone(), their_key.clone(), 110).unwrap();
+        assert!(core.import_contract("theirs 2", &wallet::policy_to_text(&late)).is_err());
+        let fine = Policy::htlc(hash2, my_key.clone(), their_key.clone(), 200).unwrap();
+        core.import_contract("theirs 2", &wallet::policy_to_text(&fine)).unwrap();
+
+        // A swap contract that is not for this wallet, or not of the plain shape, is refused.
+        let stranger = Policy::htlc(hash, their_key.clone(), vec![3u8; nothings_chain::keys::PUBKEY_BYTES], 100).unwrap();
+        assert!(core.import_contract("not mine", &wallet::policy_to_text(&stranger)).is_err());
     }
 }

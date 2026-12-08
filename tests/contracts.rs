@@ -350,6 +350,22 @@ fn upgrade_votes_lock_in_activate_and_time_out() {
 }
 
 #[test]
+fn a_reused_vote_bit_does_not_inherit_the_old_result() {
+    // `gamma` uses alpha's bit later on: its state is its own, not alpha's cached one.
+    let alpha = Deployment { name: "alpha", bit: 1, start: 10, timeout: 1_000, threshold: 8 };
+    let gamma = Deployment { name: "gamma", bit: 1, start: 500, timeout: 2_000, threshold: 8 };
+    let mut c = chain_with(Params { deployments: vec![alpha.clone()], ..Params::regtest() });
+    mine_empty(&mut c, 9);
+    for _ in 0..10 {
+        let b = block_on(&c, c.tip_hash(), c.height() + 1, 0, VERSIONBITS_TOP | 0b10, vec![]);
+        c.accept_nonblock(&b, NOW).unwrap();
+    }
+    let tip = c.tip_hash();
+    assert_eq!(c.deployment_state(&alpha, &tip).unwrap(), DeploymentState::LockedIn);
+    assert_eq!(c.deployment_state(&gamma, &tip).unwrap(), DeploymentState::Defined);
+}
+
+#[test]
 fn assumed_valid_nonblocks_skip_only_the_signature_checks() {
     let build = || {
         let (c, b) = setup();
@@ -465,4 +481,36 @@ fn a_reorg_that_makes_a_coin_younger_drops_its_relative_lock_spend_from_the_memp
     assert_eq!(m.accept(&c, spend.clone(), NOW), Err(MempoolError::TimeLocked));
     mine_empty(&mut c, 1);
     m.accept(&c, spend, NOW).unwrap();
+}
+
+#[test]
+fn a_swap_sweep_takes_every_coin_in_one_output() {
+    let (mut c, b) = setup();
+    let secret = [44u8; 32];
+    let htlc = Policy::htlc(Transaction::hashlock_of(&secret), key(2).public(), key(3).public(), (c.height() + 50) as u32).unwrap();
+    let (_, v1) = fund(&mut c, &b[0], &htlc);
+    let (_, v2) = fund(&mut c, &b[1], &htlc);
+    let utxos = c.utxos_for(&[htlc.lock()]).unwrap();
+    let mtp = c.median_time_past(&c.tip_hash()).unwrap();
+    let next = c.height() + 1;
+    let sweep = |secret| wallet::policy_sweep(&c.params, &htlc, 0, secret, &utxos, &HashSet::new(), next, mtp, lock(&key(9)), DEFAULT_MIN_FEE_PER_KB, dust(&c));
+    assert_eq!(sweep(None).unwrap_err(), WalletError::WrongSecret);
+    let mut pst = sweep(Some(secret)).unwrap();
+    assert_eq!(pst.tx.inputs.len(), 2, "every coin of the contract");
+    assert_eq!(pst.tx.outputs.len(), 1, "nothing goes back to the contract");
+    assert_eq!(pst.tx.outputs[0].lock, lock(&key(9)));
+    let fee = pst.fee();
+    assert!(fee > 0 && fee < FEE, "a fair fee, not the change: {fee}");
+    assert_eq!(pst.tx.outputs[0].value + fee, v1 + v2);
+    for i in 0..2 {
+        assert!(pst.tx.sign_input(i, &key(2), c.params.chain_id, &pst.amounts));
+    }
+    let tx = pst.finish(c.params.chain_id).unwrap();
+    let mut m = Mempool::new(MempoolConfig::for_params(&c.params));
+    m.accept(&c, tx.clone(), NOW).expect("the pool takes the sweep at the minimum fee rate");
+    mine(&mut c, vec![tx]).unwrap();
+    assert!(c.utxos_for(&[htlc.lock()]).unwrap().is_empty());
+    // The refund way sees no coin before its time.
+    let utxos = c.utxos_for(&[htlc.lock()]).unwrap();
+    assert!(wallet::policy_sweep(&c.params, &htlc, 1, None, &utxos, &HashSet::new(), next, mtp, lock(&key(9)), DEFAULT_MIN_FEE_PER_KB, dust(&c)).is_err());
 }

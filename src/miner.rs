@@ -9,6 +9,7 @@
 
 use crate::chain::{ChainError, Outcome};
 use crate::hash::Hash256;
+use crate::mempool::Template;
 use crate::net::node::Node;
 use crate::nonblock::{HEADER_SIZE, Nonblock, NonblockHeader};
 use crate::pow::bits_to_target;
@@ -156,8 +157,23 @@ pub struct Miner {
 /// A candidate nonblock on the current tip paying `lock`: mempool transactions, a coinbase worth
 /// subsidy plus their fees, `extra` in the coinbase memo. Checked with `dry_run` (everything but
 /// proof of work), so work is never spent on an invalid template.
+///
+/// If the template with mempool transactions fails that check, the mempool is out of step with
+/// the chain (it should never be, but one bad entry must not stop mining for good): entries that
+/// no longer fit are dropped, and meanwhile a nonblock with only the coinbase is mined.
 pub fn build_candidate(node: &Node, lock: Hash256, tag: &[u8], extra: u64, now: u64) -> Result<Nonblock, ChainError> {
     let tpl = node.with_mempool(|m| m.template_for_next());
+    match assemble(node, lock, tag, extra, now, &tpl) {
+        Err(e) if !tpl.txs.is_empty() => {
+            note_fallback(&e);
+            node.revalidate_mempool();
+            assemble(node, lock, tag, extra, now, &Template::default())
+        }
+        r => r,
+    }
+}
+
+fn assemble(node: &Node, lock: Hash256, tag: &[u8], extra: u64, now: u64, tpl: &Template) -> Result<Nonblock, ChainError> {
     node.with_chain(|pc| {
         let c = pc.chain();
         let tip = c.tip_hash();
@@ -172,6 +188,16 @@ pub fn build_candidate(node: &Node, lock: Hash256, tag: &[u8], extra: u64, now: 
         c.dry_run(&nb, now)?;
         Ok(nb)
     })
+}
+
+/// Say (at most once a minute) that the mempool's template was refused.
+fn note_fallback(e: &ChainError) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let last = LAST.load(Ordering::Relaxed);
+    if now >= last + 60 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        eprintln!("miner   : the waiting payments do not fit the chain ({e}); mining without them while they are re-checked");
+    }
 }
 
 /// Coinbase extra-nonce range of the GPU thread, far from the CPU threads' small counters.

@@ -2,38 +2,57 @@
 //!
 //! The node listens on 127.0.0.1 only, on a port the system picks unless one is given. At
 //! start it writes the port and a fresh random key to `<dir>/<network>/control.cookie`
-//! (readable by the owner only) and deletes the file on exit. A command connects, sends one
-//! line `key TAB command TAB arguments...`, reads the answer and closes. Whoever can read the
-//! cookie can already read the wallet phrase in the same folder, so it grants nothing new.
+//! (readable by the owner only) and deletes the file on exit. Whoever can read the cookie can
+//! already read the wallet phrase in the same folder, so it grants nothing new.
 //!
-//! An answer is `ok` or `error` on the first line, then `name TAB value` lines or rows of
-//! tab-separated fields. The command side turns them into text.
+//! The key itself never goes over the connection. A command connects and sends one line
+//! `2:nonce:proof TAB command TAB arguments...`, where the proof is a hash of the key, a
+//! fresh random nonce and the command; the node refuses a nonce it has seen before, so a
+//! copied request cannot be sent again. The answer is `ok` or `error` on the first line,
+//! then `name TAB value` lines or rows of tab-separated fields, and last `proof TAB hash`: a
+//! hash of the key, the nonce and the answer. The command side believes an `ok` only with
+//! that proof, so another program that took the port of a node that has stopped (its cookie
+//! still on disk) cannot pass for it.
+//!
+//! When the wallet file has a password, `quote` and `send` carry it as a last field
+//! `pw:HEX`: sealed with ChaCha20-Poly1305 under a key made from the control key and the
+//! request's nonce, so it never crosses the socket in the clear and is good for that one
+//! request only.
 
 use crate::{Net, load_wallet, read_locks};
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use nothings_chain::address;
 use nothings_chain::chain::UtxoEntry;
 use nothings_chain::hash::Hash256;
-use nothings_chain::mempool::MempoolConfig;
+use nothings_chain::hash::sha256;
+use nothings_chain::mempool::{FeeSpeed, MempoolConfig};
 use nothings_chain::miner::Miner;
 use nothings_chain::net::node::Node;
 use nothings_chain::pow::nonblock_work;
 use nothings_chain::pst::Pst;
 use nothings_chain::tx::{OutPoint, Transaction, TxIn, TxOut};
 use nothings_chain::wallet::balance_of;
-use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::collections::{HashSet, VecDeque};
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 /// How many recent nonblocks `history` looks through.
 const HISTORY_BLOCKS: u64 = 150;
 const MAX_LINE: u64 = 4096;
 const MAX_ANSWER: u64 = 1 << 20;
 const MAX_CONNECTIONS: usize = 8;
+/// The whole first line must arrive within this: a program that opens connections and
+/// sends nothing (or a byte at a time) cannot keep the slots from real commands.
+const FIRST_LINE: Duration = Duration::from_secs(2);
+/// Nonces remembered against replays.
+const SEEN_NONCES: usize = 4096;
 pub const MAX_MEMO: usize = 80;
 
 #[derive(Clone)]
@@ -81,6 +100,65 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Proof that `side` knows the key, bound to the nonce and to what it sends.
+fn proof(side: &str, key: &str, nonce: &str, text: &str) -> String {
+    let mut m = Vec::with_capacity(64 + key.len() + nonce.len() + text.len());
+    m.extend_from_slice(b"nothings control v2\0");
+    for part in [side, key, nonce, text] {
+        m.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        m.extend_from_slice(part.as_bytes());
+    }
+    hex(&sha256(&m))
+}
+
+/// The one-request key that seals a password between the command and the node.
+fn wire_key(key: &str, nonce: &str) -> ChaCha20Poly1305 {
+    let mut m = Vec::new();
+    m.extend_from_slice(b"nothings control v2 secret\0");
+    for part in [key, nonce] {
+        m.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        m.extend_from_slice(part.as_bytes());
+    }
+    let k = Zeroizing::new(sha256(&m));
+    ChaCha20Poly1305::new_from_slice(&k[..]).expect("32-byte key")
+}
+
+/// `pw:HEX` for a request with `nonce`. The key is new for every nonce, so a zero cipher
+/// nonce is never used twice.
+fn hide(key: &str, nonce: &str, secret: &str) -> String {
+    let sealed = wire_key(key, nonce).encrypt(&Nonce::default(), secret.as_bytes()).expect("encrypt");
+    format!("pw:{}", hex(&sealed))
+}
+
+fn unhide(key: &str, nonce: &str, field: &str) -> Option<Zeroizing<String>> {
+    let h = field.strip_prefix("pw:")?;
+    if !h.len().is_multiple_of(2) || h.len() > 2048 {
+        return None;
+    }
+    let bytes: Vec<u8> = (0..h.len()).step_by(2).map(|i| u8::from_str_radix(h.get(i..i + 2)?, 16).ok()).collect::<Option<_>>()?;
+    let plain = Zeroizing::new(wire_key(key, nonce).decrypt(&Nonce::default(), bytes.as_slice()).ok()?);
+    Some(Zeroizing::new(String::from_utf8(plain.to_vec()).ok()?))
+}
+
+/// One line, all of it before `deadline` and at most `MAX_LINE` bytes.
+fn read_line_by(s: &mut TcpStream, deadline: Instant) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 512];
+    loop {
+        let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+        s.set_read_timeout(Some(left)).ok()?;
+        let n = s.read(&mut byte).ok().filter(|n| *n > 0)?;
+        buf.extend_from_slice(&byte[..n]);
+        if let Some(end) = buf.iter().position(|b| *b == b'\n') {
+            buf.truncate(end + 1);
+            return String::from_utf8(buf).ok();
+        }
+        if buf.len() as u64 >= MAX_LINE {
+            return None;
+        }
+    }
+}
+
 pub fn serve(ctx: Ctx, port: u16) -> std::io::Result<Server> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let addr = listener.local_addr()?;
@@ -90,20 +168,26 @@ pub fn serve(ctx: Ctx, port: u16) -> std::io::Result<Server> {
     crate::private_file(&cookie, &format!("{}\n{key}\n", addr.port()))?;
     let stop = Arc::new(AtomicBool::new(false));
     let active = Arc::new(AtomicUsize::new(0));
+    let seen: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
     let stop2 = stop.clone();
     let handle = std::thread::spawn(move || {
         for conn in listener.incoming() {
             if stop2.load(Ordering::SeqCst) {
                 break;
             }
-            let Ok(stream) = conn else { continue };
+            let Ok(mut stream) = conn else { continue };
             if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
                 active.fetch_sub(1, Ordering::SeqCst);
+                // Say so rather than hang up without a word (an error needs no proof: it
+                // cannot make anyone believe that something was done).
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                let _ = stream.write_all(b"error\nthe node is busy with other commands; try again in a moment\n");
+                let _ = stream.shutdown(Shutdown::Both);
                 continue;
             }
-            let (ctx, active, key) = (ctx.clone(), active.clone(), key.clone());
+            let (ctx, active, key, seen) = (ctx.clone(), active.clone(), key.clone(), seen.clone());
             std::thread::spawn(move || {
-                handle(stream, &ctx, &key);
+                handle(stream, &ctx, &key, &seen);
                 active.fetch_sub(1, Ordering::SeqCst);
             });
         }
@@ -112,29 +196,64 @@ pub fn serve(ctx: Ctx, port: u16) -> std::io::Result<Server> {
     Ok(Server { stop, handle, addr, cookie })
 }
 
-fn handle(mut s: TcpStream, ctx: &Ctx, key: &str) {
-    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+fn handle(mut s: TcpStream, ctx: &Ctx, key: &str, seen: &Mutex<VecDeque<String>>) {
     let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut line = String::new();
-    if BufReader::new((&s).take(MAX_LINE)).read_line(&mut line).is_err() || !line.ends_with('\n') {
+    let Some(line) = read_line_by(&mut s, Instant::now() + FIRST_LINE) else {
+        let _ = s.shutdown(Shutdown::Both);
         return;
-    }
-    let fields: Vec<&str> = line.trim_end_matches(['\r', '\n']).split('\t').collect();
-    let answer = if !same(fields[0], key) {
-        std::thread::sleep(Duration::from_millis(200)); // slows down guessing; the key is 256 bits anyway
-        Err("wrong key: is this the node of another data folder?".to_string())
-    } else {
-        run(ctx, &fields[1..])
     };
-    let text = match answer {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let (head, command) = line.split_once('\t').unwrap_or((line, ""));
+    let auth = head.strip_prefix("2:").and_then(|r| r.split_once(':'));
+    let (nonce, answer) = match auth {
+        None => ("", Err("this command comes from another version of nothings than the running node; use the same version for both".to_string())),
+        Some((nonce, p)) if nonce.len() < 16 || nonce.len() > 64 || !same(p, &proof("client", key, nonce, command)) => {
+            std::thread::sleep(Duration::from_millis(200)); // slows down guessing; the key is 256 bits anyway
+            (nonce, Err("wrong key: is this the node of another data folder?".to_string()))
+        }
+        Some((nonce, _)) => {
+            let fresh = {
+                let mut seen = seen.lock().unwrap();
+                let fresh = !seen.iter().any(|n| n == nonce);
+                if fresh {
+                    seen.push_back(nonce.to_string());
+                    if seen.len() > SEEN_NONCES {
+                        seen.pop_front();
+                    }
+                }
+                fresh
+            };
+            if fresh {
+                let mut fields: Vec<&str> = if command.is_empty() { Vec::new() } else { command.split('\t').collect() };
+                let password = match fields.last() {
+                    Some(last) if last.starts_with("pw:") => {
+                        let pw = unhide(key, nonce, last);
+                        fields.pop();
+                        Some(pw)
+                    }
+                    _ => None,
+                };
+                match password {
+                    Some(None) => (nonce, Err("the wallet password did not arrive intact; try again".to_string())),
+                    Some(Some(pw)) => (nonce, run(ctx, &fields, Some(&pw))),
+                    None => (nonce, run(ctx, &fields, None)),
+                }
+            } else {
+                (nonce, Err("this request was already used once; nothing was done".to_string()))
+            }
+        }
+    };
+    let body = match answer {
         Ok(body) => format!("ok\n{body}"),
         Err(e) => format!("error\n{}\n", e.replace('\n', " ")),
     };
+    let text = format!("{body}proof\t{}\n", proof("node", key, nonce, &body));
     let _ = s.write_all(text.as_bytes());
     let _ = s.shutdown(Shutdown::Both);
 }
 
-fn run(ctx: &Ctx, f: &[&str]) -> Result<String, String> {
+fn run(ctx: &Ctx, f: &[&str], password: Option<&str>) -> Result<String, String> {
+    let speed = |s: &str| FeeSpeed::parse(s).ok_or_else(|| format!("fee: write slow, normal, fast or a number of units per 1000 bytes, not {s:?}"));
     match f {
         ["status"] => Ok(status(ctx)),
         ["peers"] => Ok(peers(ctx)),
@@ -143,8 +262,10 @@ fn run(ctx: &Ctx, f: &[&str]) -> Result<String, String> {
             set_mining(ctx, *on == "on");
             Ok(String::new())
         }
-        ["quote", to, amount, memo] => pay(ctx, to, amount, memo, None),
-        ["send", to, amount, memo, max_fee] => pay(ctx, to, amount, memo, Some(max_fee.parse::<u64>().map_err(|_| "bad fee limit")?)),
+        ["quote", to, amount, memo] => pay(ctx, to, amount, memo, None, FeeSpeed::Normal, password),
+        ["quote", to, amount, memo, fee] => pay(ctx, to, amount, memo, None, speed(fee)?, password),
+        ["send", to, amount, memo, max_fee] => pay(ctx, to, amount, memo, Some(max_fee.parse::<u64>().map_err(|_| "bad fee limit")?), FeeSpeed::Normal, password),
+        ["send", to, amount, memo, max_fee, fee] => pay(ctx, to, amount, memo, Some(max_fee.parse::<u64>().map_err(|_| "bad fee limit")?), speed(fee)?, password),
         ["flood", count, targets @ ..] if !targets.is_empty() => {
             let count = count.parse::<usize>().map_err(|_| "flood takes a number of payments")?;
             let targets = targets.iter().map(|t| address::decode(&ctx.net.params, t).map_err(|e| format!("address {t}: {e}"))).collect::<Result<Vec<_>, _>>()?;
@@ -238,15 +359,15 @@ fn peers(ctx: &Ctx) -> String {
 
 /// Price (and with `max_fee`, send) a payment from this wallet. The phrase is in memory only
 /// inside this function.
-fn pay(ctx: &Ctx, to: &str, amount: &str, memo: &str, max_fee: Option<u64>) -> Result<String, String> {
+fn pay(ctx: &Ctx, to: &str, amount: &str, memo: &str, max_fee: Option<u64>, speed: FeeSpeed, password: Option<&str>) -> Result<String, String> {
     let to = address::decode(&ctx.net.params, to.trim()).map_err(|e| format!("address: {e}"))?;
     let amount = crate::cli::parse_amount(amount).filter(|a| *a > 0).ok_or("amount: write a number like 1.5 (up to 8 decimals)")?;
     if memo.len() > MAX_MEMO || memo.chars().any(char::is_control) {
         return Err(format!("memo: at most {MAX_MEMO} bytes of plain text"));
     }
-    let wallet = load_wallet(&ctx.dir)?;
+    let wallet = load_wallet(&ctx.dir, password)?;
     let (utxos, height) = (my_utxos(ctx, &my_locks(ctx)), ctx.node.with_chain(|pc| pc.chain().height()));
-    let (rate, dust) = (ctx.node.with_mempool(|m| m.estimate_fee_rate(1)), MempoolConfig::for_params(&ctx.net.params).dust_limit);
+    let (rate, dust) = (ctx.node.with_mempool(|m| m.fee_rate_for(speed)), MempoolConfig::for_params(&ctx.net.params).dust_limit);
     let (tx, fee) = wallet.build_send(&ctx.net.params, &utxos, &reserved(ctx, &utxos), height + 1, to, amount, rate, dust, memo.as_bytes()).map_err(|e| e.to_string())?;
     drop(wallet);
     let size = tx.encode().len();
@@ -276,7 +397,7 @@ fn flood(ctx: &Ctx, count: usize, targets: &[Hash256]) -> Result<String, String>
     }
     let count = count.clamp(1, 50_000);
     let started = std::time::Instant::now();
-    let wallet = load_wallet(&ctx.dir)?;
+    let wallet = load_wallet(&ctx.dir, None)?;
     let (me, pk) = (wallet.lock_at(0), wallet.public_key(0));
     let rate = ctx.node.with_mempool(|m| m.estimate_fee_rate(1)).max(MempoolConfig::for_params(&ctx.net.params).min_fee_per_kb);
     let fee_for = |unsigned: usize, inputs: usize| ((unsigned + inputs * SIGNATURE_BYTES) as u64 * rate).div_ceil(1000) + 1;
@@ -404,7 +525,7 @@ fn classify(ctx: &Ctx, locks: &[Hash256], tx: &Transaction) -> Option<(&'static 
 }
 
 fn clean_memo(tx: &Transaction) -> String {
-    String::from_utf8(tx.memo.clone()).ok().filter(|m| m.chars().all(|c| !c.is_control())).unwrap_or_default()
+    nothings_chain::tx::memo_text(&tx.memo).unwrap_or_default()
 }
 
 /// Rows `kind, amount, other side, memo, height (0 = pending), time, confirmations, txid`.
@@ -436,6 +557,11 @@ fn history(ctx: &Ctx, limit: usize) -> String {
 
 /// The answer lines of a command, or why there is none.
 pub fn call(dir: &Path, net: &Net, fields: &[&str]) -> Result<Vec<String>, String> {
+    call_with_password(dir, net, fields, None)
+}
+
+/// `call`, with the wallet password sealed for this one request when there is one.
+pub fn call_with_password(dir: &Path, net: &Net, fields: &[&str], password: Option<&str>) -> Result<Vec<String>, String> {
     let not_running = || format!("no node is running on {} ({}); start one with `nothings{} node`", dir.display(), net.name, crate::net_flag(net));
     let cookie = std::fs::read_to_string(cookie_path(dir, net)).map_err(|_| not_running())?;
     let mut lines = cookie.lines();
@@ -446,20 +572,41 @@ pub fn call(dir: &Path, net: &Net, fields: &[&str]) -> Result<Vec<String>, Strin
     }
     let mut s = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_secs(3)).map_err(|_| not_running())?;
     s.set_read_timeout(Some(Duration::from_secs(120))).ok();
-    let mut req = key.to_string();
-    for f in fields {
-        req.push('\t');
-        req.push_str(f);
+    let nonce = random_key();
+    let mut command = fields.join("\t");
+    if let Some(pw) = password {
+        command.push('\t');
+        command.push_str(&hide(key, &nonce, pw));
     }
-    req.push('\n');
-    s.write_all(req.as_bytes()).map_err(|e| format!("cannot reach the node: {e}"))?;
+    let req = format!("2:{nonce}:{}\t{command}\n", proof("client", key, &nonce, &command));
+    // A busy node answers at once and hangs up, maybe before the request is written: read
+    // what it said even if writing failed.
+    let wrote = s.write_all(req.as_bytes());
     let mut text = String::new();
-    s.take(MAX_ANSWER).read_to_string(&mut text).map_err(|e| format!("no answer from the node: {e}"))?;
-    let mut lines = text.lines().map(str::to_string);
+    let read = s.take(MAX_ANSWER).read_to_string(&mut text);
+    if text.is_empty() {
+        wrote.map_err(|e| format!("cannot reach the node (it may be busy with other commands; try again): {e}"))?;
+        read.map_err(|e| format!("no answer from the node (it may be busy with other commands; try again): {e}"))?;
+    }
+    answer(&text, key, &nonce, port)
+}
+
+/// The lines of an answer, once it is shown to come from the node that holds the key.
+fn answer(text: &str, key: &str, nonce: &str, port: u16) -> Result<Vec<String>, String> {
+    let signed = text.trim_end_matches('\n').rsplit_once('\n').and_then(|(body, last)| Some((format!("{body}\n"), last.strip_prefix("proof\t")?)));
+    let (body, proven) = match signed {
+        Some((body, p)) => {
+            let ok = same(p, &proof("node", key, nonce, &body));
+            (body, ok)
+        }
+        None => (text.to_string(), false),
+    };
+    let mut lines = body.lines().map(str::to_string);
     match lines.next().as_deref() {
-        Some("ok") => Ok(lines.collect()),
+        Some("ok") if proven => Ok(lines.collect()),
+        Some("ok") => Err(format!("the program on port {port} is not the node of this data folder (its answer does not carry the key); if the node stopped without cleaning up, start it again")),
         Some("error") => Err(lines.next().unwrap_or_default()),
-        _ => Err("the node closed the connection without an answer".into()),
+        _ => Err("the node closed the connection without an answer (it may be busy with other commands); try again".into()),
     }
 }
 
@@ -475,6 +622,39 @@ mod tests {
     #[test]
     fn key_comparison() {
         assert!(same("abc", "abc") && !same("abc", "abd") && !same("abc", "ab"));
+    }
+
+    #[test]
+    fn a_password_crosses_sealed_and_only_for_its_own_request() {
+        let (key, nonce) = (random_key(), random_key());
+        let field = hide(&key, &nonce, "my wallet password");
+        assert!(field.starts_with("pw:") && !field.contains("password"));
+        assert_eq!(unhide(&key, &nonce, &field).as_deref().map(String::as_str), Some("my wallet password"));
+        assert!(unhide(&key, &random_key(), &field).is_none(), "another request's nonce");
+        assert!(unhide(&random_key(), &nonce, &field).is_none(), "another key");
+        assert!(unhide(&key, &nonce, "pw:zz").is_none());
+        assert!(unhide(&key, &nonce, &field[..field.len() - 2]).is_none(), "cut short");
+    }
+
+    #[test]
+    fn an_answer_counts_only_with_the_proof_of_the_key() {
+        let (key, nonce) = (random_key(), random_key());
+        let body = "ok\nheight\t12\n";
+        let real = format!("{body}proof\t{}\n", proof("node", &key, &nonce, body));
+        assert_eq!(answer(&real, &key, &nonce, 1).unwrap(), vec!["height\t12".to_string()]);
+        // Another key (a stranger on the port), another nonce (a replayed answer), a changed
+        // body, a proof made as the client, or none at all: not believed.
+        let other = random_key();
+        assert!(answer(&format!("{body}proof\t{}\n", proof("node", &other, &nonce, body)), &key, &nonce, 1).is_err());
+        assert!(answer(&format!("{body}proof\t{}\n", proof("node", &key, &other, body)), &key, &nonce, 1).is_err());
+        assert!(answer(&real.replace("12", "13"), &key, &nonce, 1).is_err());
+        assert!(answer(&format!("{body}proof\t{}\n", proof("client", &key, &nonce, body)), &key, &nonce, 1).is_err());
+        assert!(answer(body, &key, &nonce, 1).is_err());
+        // An error is shown as it is: it cannot make anyone think something was done.
+        assert_eq!(answer("error\nthe node is busy\n", &key, &nonce, 1).unwrap_err(), "the node is busy");
+        // The proofs of the two sides differ, and fields cannot be shifted between parts.
+        assert_ne!(proof("client", &key, &nonce, "status"), proof("node", &key, &nonce, "status"));
+        assert_ne!(proof("node", "ab", "c", "d"), proof("node", "a", "bc", "d"));
     }
 
     #[test]

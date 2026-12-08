@@ -5,15 +5,26 @@
 //! row of their own on a phone-sized window; the log and the charts take up the height there is.
 
 mod contracts_view;
+mod media;
+mod notify;
+mod security;
+mod updates;
+mod window;
 
 use crate::engine::{self, Config, Core, Lang, LogKind, Mode, Theme, ZOOMS, coins, rate_text, time_text};
+use crate::files;
+use crate::icons;
 use crate::kit::{self, Pal, Tone, caps, col, mono, mono_strong, pal};
+use crate::update::Release;
 use eframe::egui::{self, Align, Color32, Layout, RichText};
+use nothings_chain::attachment::Attachment;
+use nothings_chain::mempool::FeeSpeed;
 use nothings_chain::network::Network;
 use nothings_chain::wallet::Wallet;
+use notify::Kind;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,18 +63,56 @@ enum GpuInfo {
     Missing(String),
 }
 
+/// How fast a payment should confirm.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Speed {
+    Slow,
+    #[default]
+    Normal,
+    Fast,
+    /// A rate the owner types.
+    Custom,
+}
+
 #[derive(Default)]
 struct SendForm {
     to: String,
     amount: String,
     memo: String,
+    speed: Speed,
+    /// Units per 1000 bytes, for `Speed::Custom`.
+    custom_rate: String,
+    /// Send every spendable coin; the fee comes out of the amount.
+    all: bool,
+    /// A file going with the payment, already made small.
+    file: Option<files::Packed>,
     quote: Option<engine::Quote>,
-    /// Network fee rate and height (as the window last saw them) the quote was made at:
-    /// when either moves, the payment is priced again.
+    /// Fee rate and height (as the window last saw them) the quote was made at: when either
+    /// moves, the payment is priced again.
     priced_at: (u64, u64),
     /// The fee changed while the payment was on review: (old fee, new fee).
     repriced: Option<(u64, u64)>,
+    /// Asked again before a payment from a wallet with a password is signed.
+    password: Zeroizing<String>,
     note: Option<(bool, String)>, // (is_error, text)
+}
+
+impl SendForm {
+    /// Drop the payment on review and the typed password (when the wallet locks).
+    fn forget(&mut self) {
+        self.quote = None;
+        self.repriced = None;
+        self.password = Default::default();
+    }
+}
+
+/// Where the look for a new release stands.
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate(u64),
+    Found(Release),
+    Failed(String),
 }
 
 pub struct App {
@@ -95,6 +144,16 @@ pub struct App {
     applied_zoom: f32,
     /// The Contracts section.
     con: contracts_view::State,
+    /// The wallet password: lock screen, settings, idle time.
+    sec: security::State,
+    notes: notify::Notes,
+    media: media::Media,
+    update: Arc<Mutex<UpdateState>>,
+    update_at: Option<Instant>,
+    /// Asked to switch to another network: waiting for a second click.
+    switch_to: Option<Network>,
+    /// Confirmed: restart on this network after the frame.
+    switch_go: Option<Network>,
 }
 
 /// Window widths where the layout changes.
@@ -142,6 +201,13 @@ impl App {
             applied_dark: None,
             applied_zoom: 0.0,
             con: Default::default(),
+            sec: Default::default(),
+            notes: Default::default(),
+            media: Default::default(),
+            update: Arc::new(Mutex::new(UpdateState::Idle)),
+            update_at: None,
+            switch_to: None,
+            switch_go: None,
         };
         app.apply_look(&cc.egui_ctx);
         if engine::has_wallet(&app.dir) {
@@ -210,6 +276,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.apply_look(&ctx);
+        self.window_frame(&ctx);
+        self.con.forget_secret(&ctx);
+        self.watch_idle(&ctx);
+        self.watch_updates(&ctx);
         if let Some(r) = self.pending.lock().unwrap().take() {
             match r {
                 Ok(c) => {
@@ -223,19 +293,43 @@ impl eframe::App for App {
             Screen::Running => {
                 self.screen = Screen::Running;
                 if let Some(core) = self.core.take() {
-                    self.running(ui, &core);
-                    self.core = Some(core);
+                    if engine::is_unlocked(&self.dir) {
+                        self.running(ui, &core);
+                    } else {
+                        let p = pal(ui);
+                        self.title_bar(ui);
+                        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::same(24))).show(ui, |ui| self.lock_screen(ui));
+                    }
+                    match self.switch_go.take() {
+                        // Stop this network's node (it saves its state), then start the other.
+                        Some(net) => {
+                            drop(core);
+                            self.net = net;
+                            self.auto_started = false;
+                            self.send = SendForm::default();
+                            self.media = Default::default();
+                            self.con = Default::default();
+                            self.launch(&ctx);
+                        }
+                        None => self.core = Some(core),
+                    }
                 }
             }
             other => {
                 self.screen = other;
                 let p = pal(ui);
+                self.title_bar(ui);
                 egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::same(16))).show(ui, |ui| {
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.setup(ui, &ctx));
                 });
             }
         }
+        self.toasts(&ctx);
         ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        engine::lock_wallet(&self.dir);
     }
 }
 
@@ -273,8 +367,9 @@ fn brand(ui: &mut egui::Ui, size: f32) {
     let p = pal(ui);
     ui.spacing_mut().item_spacing.x = 8.0;
     logo(ui, size);
-    ui.label(mono_strong("NOTHINGS", 12.0).extra_letter_spacing(1.0));
-    ui.label(mono("CORE", 12.0).extra_letter_spacing(1.0).color(p.muted));
+    // Not selectable, so a press on the name moves the window like the rest of the title bar.
+    ui.add(egui::Label::new(mono_strong("NOTHINGS", 12.0).extra_letter_spacing(1.0)).selectable(false));
+    ui.add(egui::Label::new(mono("CORE", 12.0).extra_letter_spacing(1.0).color(p.muted)).selectable(false));
 }
 
 /// "14:02:37" in UTC.
@@ -322,14 +417,20 @@ fn tab_strip<T: PartialEq + Copy>(ui: &mut egui::Ui, current: &mut T, items: &[(
     let mut changed = false;
     ui.spacing_mut().item_spacing.x = 0.0;
     for (value, name) in items {
-        let font = egui::FontId::new(11.5, egui::FontFamily::Monospace);
+        let font = egui::FontId::proportional(14.0);
         let galley = ui.painter().layout_no_wrap(name.to_string(), font.clone(), p.text);
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 24.0, height), egui::Sense::click());
+        let icon = kit::icon_for(name);
+        let lead = if icon.is_some() { 22.0 } else { 0.0 };
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + lead + 28.0, height), egui::Sense::click());
         let on = *current == *value;
         let color = if on || resp.hovered() { p.text } else { p.muted };
-        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *name, font, color);
+        let left = rect.center().x - (galley.size().x + lead) / 2.0;
+        if let Some(i) = icon {
+            kit::paint_icon(ui, egui::Rect::from_center_size(egui::pos2(left + 8.0, rect.center().y), egui::Vec2::splat(16.0)), i, 16.0, if on { p.green } else { color });
+        }
+        ui.painter().text(egui::pos2(left + lead, rect.center().y), egui::Align2::LEFT_CENTER, *name, font, color);
         if on {
-            ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(rect.left() + 6.0, rect.bottom() - 2.0), rect.right_bottom() - egui::vec2(6.0, 0.0)), 0.0, p.green);
+            ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(rect.left() + 6.0, rect.bottom() - 2.0), rect.right_bottom() - egui::vec2(6.0, 0.0)), 1.0, p.green);
         }
         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
             *current = *value;
@@ -383,7 +484,7 @@ impl App {
                                         "Цепочка в этой папке данных создана старой несовместимой версией. Кошелёк это не затрагивает: 24 слова, адреса и контракты остаются. Начните цепочку заново: старая будет переименована, а не удалена, и узел синхронизируется снова.",
                                     )));
                                     ui.add_space(6.0);
-                                    ui.label(RichText::new(&e).color(p.muted).size(11.0));
+                                    ui.label(RichText::new(&e).color(p.muted).size(12.0));
                                     fresh = kit::btn(ui, self.t("Start the chain again", "Начать цепочку заново"), Tone::Green, true).clicked();
                                 } else {
                                     ui.label(RichText::new(&e).color(p.pink));
@@ -547,7 +648,7 @@ impl App {
                     ui.add(egui::Label::new(mono_strong(self.dir.display().to_string(), 12.0)).wrap());
                     ui.horizontal(|ui| {
                         ui.label(mono_strong(free_text, 12.0).color(free_color));
-                        ui.label(mono(texts.1, 11.5).color(p.muted));
+                        ui.label(mono(texts.1, 12.5).color(p.muted));
                     });
                     if free.is_some_and(|b| b < 10 * GB) {
                         ui.label(RichText::new(texts.7).color(free_color).size(12.0));
@@ -560,7 +661,7 @@ impl App {
                         ui.label(RichText::new(text).color(if *is_err { p.pink } else { p.green }).size(12.0));
                     }
                     if self.fixed_dir {
-                        ui.label(RichText::new(self.t("Set with --dir on the command line.", "Задана параметром --dir в командной строке.")).color(p.muted).size(11.5));
+                        ui.label(RichText::new(self.t("Set with --dir on the command line.", "Задана параметром --dir в командной строке.")).color(p.muted).size(12.5));
                     }
                     ui.horizontal_wrapped(|ui| {
                         if has_wallet {
@@ -612,6 +713,22 @@ impl App {
         self.dir_note = None;
     }
 
+    /// The optional password under the create and restore forms.
+    fn setup_password(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let ru = self.ru();
+        ui.add_space(8.0);
+        kit::hline(ui);
+        ui.add_space(4.0);
+        ui.label(kit::sans_strong(self.t("Password for this computer", "Пароль на этом компьютере"), 15.0));
+        ui.label(RichText::new(self.t(
+            "Recommended. It encrypts the wallet file, and the app asks for it at start and before every payment. The 24 words restore the wallet anywhere, with or without it. Leave both fields empty for no password.",
+            "Рекомендуется. Пароль шифрует файл кошелька, приложение спрашивает его при запуске и перед каждым платежом. 24 слова восстанавливают кошелёк где угодно, с паролем или без. Оставьте оба поля пустыми, чтобы обойтись без пароля.",
+        )).color(p.muted).size(13.0));
+        let w = ui.available_width().min(360.0);
+        self.sec.setup.fields(ui, ru, w);
+    }
+
     fn new_wallet(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, wallet: Wallet, phrase: Zeroizing<String>, mut written: bool) {
         let mut next = None;
         kit::panel(
@@ -630,7 +747,7 @@ impl App {
                     let cols = if ui.available_width() < 420.0 { 2 } else { 4 };
                     egui::Grid::new("phrase").num_columns(cols).spacing([18.0, 8.0]).show(ui, |ui| {
                         for (i, w) in phrase.split_whitespace().enumerate() {
-                            ui.label(mono(format!("{:>2}", i + 1), 11.0).color(pal(ui).muted));
+                            ui.label(mono(format!("{:>2}", i + 1), 12.0).color(pal(ui).muted));
                             ui.label(mono_strong(w, 13.0));
                             if i % (cols / 2) == cols / 2 - 1 {
                                 ui.end_row();
@@ -638,8 +755,10 @@ impl App {
                         }
                     });
                     ui.checkbox(&mut written, self.t("I wrote the phrase on paper", "Я записал фразу на бумагу"));
+                    self.setup_password(ui);
+                    let ok = written && self.sec.setup.result(self.ru()).is_ok();
                     ui.horizontal(|ui| {
-                        if kit::btn(ui, self.t("Continue", "Продолжить"), Tone::Green, written).clicked() {
+                        if kit::btn(ui, self.t("Continue", "Продолжить"), Tone::Green, ok).clicked() {
                             next = Some(true);
                         }
                         if kit::btn(ui, self.t("Back", "Назад"), Tone::Plain, true).clicked() {
@@ -650,11 +769,20 @@ impl App {
             },
         );
         match next {
-            Some(true) => match engine::write_wallet(&self.dir, &wallet) {
-                Ok(()) => self.launch(ctx),
-                Err(e) => self.screen = Screen::Failed(e),
-            },
-            Some(false) => self.screen = Screen::Welcome,
+            Some(true) => {
+                let pw = self.sec.setup.result(self.ru()).ok().flatten().map(str::to_string).map(Zeroizing::new);
+                match engine::write_wallet(&self.dir, &wallet, pw.as_deref().map(String::as_str)) {
+                    Ok(()) => {
+                        self.sec.setup.clear();
+                        self.launch(ctx)
+                    }
+                    Err(e) => self.screen = Screen::Failed(e),
+                }
+            }
+            Some(false) => {
+                self.sec.setup.clear();
+                self.screen = Screen::Welcome
+            }
             None => self.screen = Screen::NewWallet { wallet, phrase, written },
         }
     }
@@ -672,8 +800,10 @@ impl App {
                     if let Some(e) = &err {
                         ui.label(RichText::new(e).color(pal(ui).pink));
                     }
+                    self.setup_password(ui);
+                    let ok = self.sec.setup.result(self.ru()).is_ok();
                     ui.horizontal(|ui| {
-                        if kit::btn(ui, self.t("Restore", "Восстановить"), Tone::Green, true).clicked() {
+                        if kit::btn(ui, self.t("Restore", "Восстановить"), Tone::Green, ok).clicked() {
                             next = Some(true);
                         }
                         if kit::btn(ui, self.t("Back", "Назад"), Tone::Plain, true).clicked() {
@@ -685,10 +815,16 @@ impl App {
         );
         match next {
             Some(true) => match Wallet::from_phrase(&text) {
-                Ok(w) => match engine::write_wallet(&self.dir, &w) {
-                    Ok(()) => self.launch(ctx),
-                    Err(e) => self.screen = Screen::Failed(e),
-                },
+                Ok(w) => {
+                    let pw = self.sec.setup.result(self.ru()).ok().flatten().map(str::to_string).map(Zeroizing::new);
+                    match engine::write_wallet(&self.dir, &w, pw.as_deref().map(String::as_str)) {
+                        Ok(()) => {
+                            self.sec.setup.clear();
+                            self.launch(ctx)
+                        }
+                        Err(e) => self.screen = Screen::Failed(e),
+                    }
+                }
                 Err(_) => {
                     err = Some(self.t("That is not a valid 24-word phrase.", "Это не корректная фраза из 24 слов.").to_string());
                     self.screen = Screen::Restore { text, err };
@@ -722,19 +858,42 @@ impl App {
             core.start_mining(self.cfg.mode, self.cfg.threads);
         }
         let s = core.snap.lock().unwrap();
+        self.watch_events(&s);
+        self.take_dropped_files(ui.ctx());
         let p = pal(ui);
         let width = ui.ctx().content_rect().width();
+        let sealed = engine::wallet_sealed(&self.dir);
+        let (mut lock, mut bell) = (false, false);
 
-        egui::Panel::top("head").frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(12, 0))).show(ui, |ui| {
+        egui::Panel::top("head").frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 16, right: 0, top: 0, bottom: 0 })).show(ui, |ui| {
+            // The header is the title bar too: its empty space moves the window.
+            let bar = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(ui.max_rect().width(), 56.0));
+            Self::drag_area(ui, bar);
             ui.horizontal(|ui| {
-                ui.set_min_height(if width < PHONE { 48.0 } else { 44.0 });
-                brand(ui, 18.0);
-                ui.add_space(10.0);
+                ui.set_min_height(56.0);
+                brand(ui, 20.0);
+                ui.add_space(16.0);
                 if width >= NARROW {
                     self.tabs(ui);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    self.window_buttons(ui, 56.0);
+                    ui.add_space(12.0);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let unread = self.notes.unread;
+                    let label = match (unread, width < NARROW) {
+                        (0, true) => String::new(),
+                        (0, false) => self.t("Notifications", "Уведомления").to_string(),
+                        (n, true) => n.to_string(),
+                        (n, false) => format!("{} · {n}", self.t("Notifications", "Уведомления")),
+                    };
+                    bell = kit::btn_with(ui, Some(icons::BELL), &label, if unread > 0 { Tone::Orange } else { Tone::Plain }, true, 0.0).clicked();
+                    if sealed {
+                        lock = kit::btn(ui, self.t("Lock", "Заблокировать"), Tone::Plain, true)
+                            .on_hover_text(self.t("Lock the wallet now. The node keeps running.", "Заблокировать кошелёк сейчас. Узел продолжит работать."))
+                            .clicked();
+                    }
                     if self.net.is_test() {
                         kit::tag(ui, self.net.name(), p.orange);
                     }
@@ -748,38 +907,46 @@ impl App {
             }
         });
 
-        egui::Panel::top("ticker").frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(12, 6))).show(ui, |ui| {
-            let r = ui.max_rect().expand2(egui::vec2(12.0, 6.0));
-            ui.painter().with_clip_rect(r).hline(r.x_range(), r.bottom() - 0.5, egui::Stroke::new(1.0, p.line));
-            egui::ScrollArea::horizontal().id_salt("ticker").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+        // The status bar: is the node in step with the network, and is anything running.
+        egui::Panel::bottom("status").frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(16, 8))).show(ui, |ui| {
+            let r = ui.max_rect().expand2(egui::vec2(16.0, 8.0));
+            ui.painter().with_clip_rect(r).hline(r.x_range(), r.top() + 0.5, egui::Stroke::new(1.0, p.line));
+            egui::ScrollArea::horizontal().id_salt("status").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    let (color, state) = if s.peers.is_empty() {
-                        (p.orange, self.t("no peers", "нет пиров").to_string())
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (color, glyph, state) = if s.fatal.is_some() {
+                        (p.pink, icons::CIRCLE_ALERT, self.t("Node stopped", "Узел остановлен").to_string())
+                    } else if s.peers.is_empty() {
+                        (p.orange, icons::RADIO_TOWER, self.t("Looking for peers", "Поиск пиров").to_string())
                     } else if s.best_peer_height > s.height {
-                        (p.orange, format!("{} {}/{}", self.t("syncing", "синхронизация"), s.height, s.best_peer_height))
+                        (p.orange, icons::REFRESH_CW, format!("{} {} / {}", self.t("Syncing", "Синхронизация"), s.height, s.best_peer_height))
                     } else {
-                        (p.green, self.t("synced", "синхронизировано").to_string())
+                        (p.green, icons::CIRCLE_CHECK, self.t("In sync", "Синхронизировано").to_string())
                     };
-                    kit::dot(ui, color);
-                    ui.label(mono(state, 11.0).color(p.muted));
-                    let item = |ui: &mut egui::Ui, label: &str, value: String, c: Color32| {
-                        ui.add_space(12.0);
-                        ui.label(mono(label, 11.0).color(p.muted));
-                        ui.label(mono_strong(value, 11.0).color(c));
+                    kit::icon(ui, glyph, 14.0, color);
+                    ui.label(RichText::new(state).size(12.5));
+                    let item = |ui: &mut egui::Ui, glyph: icons::Icon, label: &str, value: String, c: Color32| {
+                        ui.add_space(16.0);
+                        kit::icon(ui, glyph, 14.0, p.muted);
+                        ui.label(RichText::new(label).size(12.5).color(p.muted));
+                        ui.label(mono_strong(value, 12.5).color(c));
                     };
-                    item(ui, self.t("height", "высота"), s.height.to_string(), p.text);
-                    item(ui, self.t("peers", "пиры"), s.peers.len().to_string(), p.text);
-                    item(ui, self.t("mempool", "мемпул"), format!("{} tx", s.mempool), p.text);
-                    item(ui, self.t("difficulty", "сложность"), format_difficulty(s.difficulty), p.text);
-                    item(ui, self.t("hashrate", "хешрейт"), if s.mining { rate_text(s.hashrate) } else { "—".into() }, if s.mining { p.green } else { p.muted });
-                    item(ui, self.t("network", "сеть"), core.net.name.to_string(), p.orange);
-                    item(ui, self.t("tip", "вершина"), s.tip.clone(), p.muted);
+                    item(ui, icons::BLOCKS, self.t("Block", "Блок"), s.height.to_string(), p.text);
+                    item(ui, icons::USERS, self.t("Peers", "Пиры"), s.peers.len().to_string(), if s.peers.is_empty() { p.orange } else { p.text });
+                    if s.mining {
+                        item(ui, icons::PICKAXE, self.t("Mining", "Майнинг"), rate_text(s.hashrate), p.green);
+                    }
+                    if sealed {
+                        ui.add_space(16.0);
+                        kit::icon(ui, icons::LOCK_OPEN, 14.0, p.muted);
+                        ui.label(RichText::new(self.t("Wallet unlocked", "Кошелёк разблокирован")).size(12.5).color(p.muted));
+                    }
                 });
             });
         });
+        self.notes_panel(ui);
 
-        let margin = if width < PHONE { 8 } else { 12 };
+        let margin = if width < PHONE { 12 } else { 24 };
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::same(margin))).show(ui, |ui| {
             if let Some(e) = &s.fatal {
                 ui.label(RichText::new(format!("{}: {e}", self.t("The node stopped", "Узел остановился"))).color(p.pink));
@@ -794,6 +961,17 @@ impl App {
                 };
                 ui.label(RichText::new(text).color(p.orange));
             }
+            if let Some(Release { version, .. }) = self.found_release()
+                && self.cfg.skip_version != version
+            {
+                self.update_banner(ui);
+            }
+            if self.cfg.check_updates.is_none() {
+                self.update_question(ui);
+            }
+            if self.password_banner(ui) {
+                self.tab = Tab::Settings;
+            }
             let height = ui.available_height();
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
                 Tab::Node => self.node_tab(ui, core, &s, height),
@@ -804,6 +982,37 @@ impl App {
                 Tab::Settings => self.settings_tab(ui, core),
             });
         });
+        drop(s);
+        if lock {
+            self.lock_now();
+        }
+        if bell {
+            self.notes.open = !self.notes.open;
+            self.notes.unread = 0;
+        }
+    }
+
+    /// A file dropped on the window goes with the next payment.
+    fn take_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if let Some(path) = dropped.into_iter().next() {
+            self.tab = Tab::Wallet;
+            self.wallet_view = WalletView::Send;
+            self.attach(&path);
+        }
+    }
+
+    /// Pack a file for the payment being written.
+    fn attach(&mut self, path: &std::path::Path) {
+        let ru = self.ru();
+        match files::pack(path, &self.send.memo) {
+            Ok(packed) => {
+                self.send.forget();
+                self.send.file = Some(packed);
+                self.send.note = None;
+            }
+            Err(e) => self.notes.push(Kind::Error, if ru { "Файл не прикреплён" } else { "File not attached" }, e.text(ru)),
+        }
     }
 
     // ── Node ──
@@ -884,7 +1093,7 @@ impl App {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
                                 ui.label(kit::sans_strong(title, 13.0).color(if done { p.muted } else { p.text }));
-                                ui.label(RichText::new(text).color(p.muted).size(11.5));
+                                ui.label(RichText::new(text).color(p.muted).size(12.5));
                             });
                             if !done {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1022,7 +1231,7 @@ impl App {
             },
             |ui| {
                 if s.peers.is_empty() {
-                    kit::pad(ui, |ui| ui.label(kit::muted(ui, empty)));
+                    kit::pad(ui, |ui| kit::empty(ui, icons::USERS, empty));
                     return;
                 }
                 let rows = s
@@ -1030,12 +1239,12 @@ impl App {
                     .iter()
                     .take(limit)
                     .map(|(addr, height, inbound)| {
-                        let mut r = vec![mono(addr.to_string(), 11.5)];
+                        let mut r = vec![mono(addr.to_string(), 12.5)];
                         if !narrow {
-                            r.push(mono(if *inbound { "in" } else { "out" }, 11.5).color(p.muted));
+                            r.push(mono(if *inbound { "in" } else { "out" }, 12.5).color(p.muted));
                         }
                         let behind = *height < s.height;
-                        r.push(mono(height.to_string(), 11.5).color(if behind { p.orange } else { p.text }));
+                        r.push(mono(height.to_string(), 12.5).color(if behind { p.orange } else { p.text }));
                         r
                     })
                     .collect();
@@ -1068,7 +1277,7 @@ impl App {
                         ui.label(mono("NTH", 12.0).color(p.muted));
                     });
                     if s.immature > 0 {
-                        ui.label(mono(format!("+ {} {}", coins(s.immature), self.t("maturing", "созревает")), 11.5).color(p.muted));
+                        ui.label(mono(format!("+ {} {}", coins(s.immature), self.t("maturing", "созревает")), 12.5).color(p.muted));
                     }
                     ui.add_space(6.0);
                     ui.columns(2, |c| {
@@ -1119,9 +1328,9 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     for (k, v, c) in rows {
                         ui.horizontal(|ui| {
-                            ui.label(mono(k, 11.5).color(p.muted));
+                            ui.label(mono(k, 12.5).color(p.muted));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add(egui::Label::new(mono(v, 11.5).color(c)).truncate());
+                                ui.add(egui::Label::new(mono(v, 12.5).color(c)).truncate());
                             });
                         });
                     }
@@ -1158,7 +1367,22 @@ impl App {
         }
         let wide = width >= WIDE;
         match self.wallet_view {
-            WalletView::Activity => self.activity_panel(ui, s),
+            WalletView::Activity => {
+                let open = self.media.open.clone().and_then(|id| s.activity.iter().position(|r| r.txid == id));
+                match open {
+                    Some(i) if wide => {
+                        ui.columns(2, |c| {
+                            self.activity_panel(&mut c[0], s);
+                            self.payment_details(&mut c[1], &s.activity[i]);
+                        });
+                    }
+                    Some(i) => {
+                        self.payment_details(ui, &s.activity[i]);
+                        self.activity_panel(ui, s);
+                    }
+                    None => self.activity_panel(ui, s),
+                }
+            }
             WalletView::Send => {
                 if wide {
                     ui.columns(2, |c| {
@@ -1222,14 +1446,14 @@ impl App {
                     .iter()
                     .enumerate()
                     .filter(|(_, a)| a.coins > 0)
-                    .map(|(i, a)| vec![mono(format!("#{i}"), 11.5).color(p.muted), mono(short(&a.address, 8), 11.5), mono(coins(a.spendable), 11.5).color(p.green)])
+                    .map(|(i, a)| vec![mono(format!("#{i}"), 12.5).color(p.muted), mono(short(&a.address, 8), 12.5), mono(coins(a.spendable), 12.5).color(p.green)])
                     .collect::<Vec<_>>();
                 if rows.is_empty() {
-                    kit::pad(ui, |ui| ui.label(kit::muted(ui, self.t("No coins yet.", "Монет пока нет."))));
+                    kit::pad(ui, |ui| kit::empty(ui, icons::COINS, self.t("No coins yet.", "Монет пока нет.")));
                 } else {
                     kit::table(ui, &[col("#", 0.4, false), col(self.t("Address", "Адрес"), 2.4, false), col(self.t("Spendable", "Доступно"), 1.4, true)], rows);
                 }
-                kit::pad(ui, |ui| ui.label(RichText::new(note).color(p.muted).size(11.5)));
+                kit::pad(ui, |ui| ui.label(RichText::new(note).color(p.muted).size(12.5)));
             },
         );
     }
@@ -1274,9 +1498,9 @@ impl App {
                     ui.add(egui::Label::new(mono(&address, 12.0)).wrap());
                     ui.horizontal_wrapped(|ui| {
                         copy_now = kit::btn(ui, copy, if copied { Tone::Green } else { Tone::Orange }, true).clicked();
-                        ui.label(mono(format!("{} {} NTH", self.t("holds", "на адресе"), coins(row.spendable + row.immature)), 11.5).color(p.muted));
+                        ui.label(mono(format!("{} {} NTH", self.t("holds", "на адресе"), coins(row.spendable + row.immature)), 12.5).color(p.muted));
                     });
-                    ui.label(RichText::new(note).color(p.muted).size(11.5));
+                    ui.label(RichText::new(note).color(p.muted).size(12.5));
                 })
             },
         );
@@ -1308,7 +1532,7 @@ impl App {
                         if on {
                             ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())), 0.0, p.green);
                         }
-                        let font = egui::FontId::monospace(11.5);
+                        let font = egui::FontId::monospace(12.5);
                         ui.painter().text(rect.left_center() + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, format!("#{i}"), font.clone(), p.muted);
                         let keep = if rect.width() < 420.0 { 6 } else { 12 };
                         ui.painter().text(rect.left_center() + egui::vec2(46.0, 0.0), egui::Align2::LEFT_CENTER, short(&a.address, keep), font.clone(), p.text);
@@ -1394,22 +1618,22 @@ impl App {
                 for (n, a) in s.addresses.iter().enumerate() {
                     row(ui, &mut |ui, i, cw| match i {
                         0 => {
-                            ui.label(mono(format!("#{n}"), 11.5).color(p.muted));
+                            ui.label(mono(format!("#{n}"), 12.5).color(p.muted));
                         }
                         1 => {
                             let keep = ((cw / 7.0) as usize).saturating_sub(4) / 2;
                             let text = if keep * 2 + 1 >= a.address.len() { a.address.clone() } else { short(&a.address, keep.max(4)) };
-                            ui.label(mono(text, 11.5)).on_hover_text(&a.address);
+                            ui.label(mono(text, 12.5)).on_hover_text(&a.address);
                         }
                         2 => {
                             if a.immature > 0 {
-                                ui.label(mono(format!("+{}", coins(a.immature)), 11.5).color(p.orange));
+                                ui.label(mono(format!("+{}", coins(a.immature)), 12.5).color(p.orange));
                                 ui.add_space(6.0);
                             }
-                            ui.label(mono(coins(a.spendable), 11.5).color(if a.spendable > 0 { p.green } else { p.muted }));
+                            ui.label(mono(coins(a.spendable), 12.5).color(if a.spendable > 0 { p.green } else { p.muted }));
                         }
                         3 => {
-                            ui.label(mono(a.coins.to_string(), 11.5));
+                            ui.label(mono(a.coins.to_string(), 12.5));
                         }
                         _ => {
                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -1434,7 +1658,7 @@ impl App {
                             "Все адреса получены из одной фразы из 24 слов, поэтому фраза восстанавливает их все. Баланс у них общий.",
                         ))
                         .color(p.muted)
-                        .size(11.5),
+                        .size(12.5),
                     );
                     if narrow {
                         scan_bottom = kit::btn(ui, find, Tone::Plain, true).clicked();
@@ -1480,7 +1704,7 @@ impl App {
             |_| {},
             |ui| {
                 if s.utxos.is_empty() {
-                    kit::pad(ui, |ui| ui.label(kit::muted(ui, self.t("No coins yet. Start mining or receive a payment.", "Монет пока нет. Включите майнинг или получите платёж."))));
+                    kit::pad(ui, |ui| kit::empty(ui, icons::COINS, self.t("No coins yet. Start mining or receive a payment.", "Монет пока нет. Включите майнинг или получите платёж.")));
                     return;
                 }
                 let rows = s
@@ -1496,14 +1720,14 @@ impl App {
                             (self.t("spendable", "доступна"), p.green)
                         };
                         let source = if u.coinbase { self.t("reward", "награда") } else { self.t("payment", "платёж") };
-                        let mut cells = vec![mono(format!("{}…:{}", &u.txid[..if narrow { 8 } else { 16 }], u.vout), 11.5)];
+                        let mut cells = vec![mono(format!("{}…:{}", &u.txid[..if narrow { 8 } else { 16 }], u.vout), 12.5)];
                         if !narrow {
-                            cells.push(mono(format!("#{}", u.address), 11.5).color(p.muted));
-                            cells.push(mono(source, 11.5).color(if u.coinbase { p.yellow } else { p.muted }));
+                            cells.push(mono(format!("#{}", u.address), 12.5).color(p.muted));
+                            cells.push(mono(source, 12.5).color(if u.coinbase { p.yellow } else { p.muted }));
                         }
-                        cells.push(mono(coins(u.value), 11.5).color(if u.maturing || u.reserved { p.muted } else { p.text }));
-                        cells.push(mono(u.confirmations.to_string(), 11.5).color(p.muted));
-                        cells.push(mono_strong(word.to_uppercase(), 10.0).color(color));
+                        cells.push(mono(coins(u.value), 12.5).color(if u.maturing || u.reserved { p.muted } else { p.text }));
+                        cells.push(mono(u.confirmations.to_string(), 12.5).color(p.muted));
+                        cells.push(kit::sans_strong(word, 12.5).color(color));
                         cells
                     })
                     .collect();
@@ -1523,24 +1747,75 @@ impl App {
                             "Каждая строка — монета, которая тратится целиком: платёж берёт столько, сколько нужно, а сдача возвращается новой монетой.",
                         ))
                         .color(p.muted)
-                        .size(11.5),
+                        .size(12.5),
                     );
                 });
             },
         );
     }
 
+    /// The fee speed as the engine takes it, or why the custom rate cannot be used.
+    fn fee_speed(&self) -> Result<FeeSpeed, String> {
+        Ok(match self.send.speed {
+            Speed::Slow => FeeSpeed::Slow,
+            Speed::Normal => FeeSpeed::Normal,
+            Speed::Fast => FeeSpeed::Fast,
+            Speed::Custom => match self.send.custom_rate.trim().parse::<u64>() {
+                Ok(r) if r > 0 => FeeSpeed::Manual(r),
+                _ => return Err(self.t("Fee: type a whole number of units per 1000 bytes, like 50.", "Комиссия: введите целое число единиц за 1000 байт, например 50.").into()),
+            },
+        })
+    }
+
+    /// The rate the payment would be priced at now, to notice when it moves.
+    fn rate_now(&self, s: &engine::Snapshot) -> u64 {
+        match self.send.speed {
+            Speed::Slow => s.fee_rates[0],
+            Speed::Normal => s.fee_rates[1],
+            Speed::Fast => s.fee_rates[2],
+            Speed::Custom => self.send.custom_rate.trim().parse().unwrap_or(0),
+        }
+    }
+
+    /// The memo bytes: the note, or the attached file with the note inside it.
+    fn send_memo(&self) -> Result<Vec<u8>, String> {
+        let ru = self.ru();
+        match &self.send.file {
+            Some(f) => Attachment { note: self.send.memo.clone(), ..f.attachment.clone() }.encode().map_err(|e| match e {
+                nothings_chain::attachment::AttachError::TooLarge(n) => {
+                    if ru {
+                        format!("Файл вместе с заметкой не помещается: {} из {}. Сократите заметку.", media::size_text(n), media::size_text(nothings_chain::attachment::MAX_MEMO_BYTES))
+                    } else {
+                        format!("The file and the note do not fit together: {} of {}. Shorten the note.", media::size_text(n), media::size_text(nothings_chain::attachment::MAX_MEMO_BYTES))
+                    }
+                }
+                nothings_chain::attachment::AttachError::Empty => self.t("The file is empty.", "Файл пустой.").into(),
+            }),
+            None => Ok(self.send.memo.as_bytes().to_vec()),
+        }
+    }
+
+    fn price(&self, core: &Core) -> Result<engine::Quote, String> {
+        let speed = self.fee_speed()?;
+        let memo = self.send_memo()?;
+        let r = engine::SendRequest { to: &self.send.to, amount: &self.send.amount, memo: &memo, speed, all: self.send.all };
+        core.prepare_send(&r).map_err(|e| e.text(self.cfg.lang))
+    }
+
     fn send_panel(&mut self, ui: &mut egui::Ui, core: &Core, s: &engine::Snapshot) {
         let p = pal(ui);
+        let ru = self.ru();
+        let sealed = engine::wallet_sealed(&self.dir);
         // The network's fee rate moves with the pool, and new nonblocks change the coins: a
         // payment on review is priced again whenever either changes, never sent at a stale fee.
         let mut repriced_now = false;
+        let rate_now = self.rate_now(s);
         if let Some(q) = &self.send.quote
-            && self.send.priced_at != (s.fee_rate, s.height)
+            && self.send.priced_at != (rate_now, s.height)
         {
             let old = q.fee;
-            self.send.priced_at = (s.fee_rate, s.height);
-            match core.prepare_send(&self.send.to, &self.send.amount, &self.send.memo) {
+            self.send.priced_at = (rate_now, s.height);
+            match self.price(core) {
                 Ok(q) => {
                     if q.fee != old {
                         self.send.repriced = Some((old, q.fee));
@@ -1549,117 +1824,289 @@ impl App {
                     self.send.quote = Some(q);
                 }
                 Err(e) => {
-                    self.send.quote = None;
-                    self.send.note = Some((true, e.text(self.cfg.lang)));
+                    self.send.forget();
+                    self.send.note = Some((true, e));
                 }
             }
         }
         let reviewing = self.send.quote.is_some();
-        let labels = (self.t("To", "Кому"), self.t("Amount, NTH", "Сумма, NTH"), self.t("Note (optional, public)", "Заметка (необязательно, публична)"));
-        let rate = format!("{} {} NTH/kB", self.t("fee rate", "комиссия"), coins(s.fee_rate));
         let hint = address_hint(self.net);
+        let spacing = self.net_params_spacing(core);
         let mut action: Option<bool> = None; // Some(true) = review or confirm, Some(false) = cancel
-        let texts =
-            (self.t("Review payment", "Проверить платёж"), self.t("Confirm and send", "Подтвердить и отправить"), self.t("Cancel", "Отмена"), self.t("Fee", "Комиссия"), self.t("Total", "Итого"));
+        let (mut pick_file, mut drop_file) = (false, false);
         kit::panel(
             ui,
             Some(self.t("Send", "Отправить")),
-            |ui| {
-                ui.label(mono(rate, 10.5).color(p.muted));
-            },
+            |_| {},
             |ui| {
                 kit::pad(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.spacing_mut().item_spacing.y = 6.0;
                     let w = ui.available_width();
-                    ui.label(caps(ui, labels.0));
+                    ui.label(caps(ui, self.t("To", "Кому")));
                     ui.add_enabled_ui(!reviewing, |ui| kit::field(ui, &mut self.send.to, w, hint));
-                    ui.add_space(4.0);
-                    ui.label(caps(ui, labels.1));
-                    ui.add_enabled_ui(!reviewing, |ui| kit::field(ui, &mut self.send.amount, 200.0_f32.min(w), "0.0"));
-                    ui.add_space(4.0);
-                    ui.label(caps(ui, labels.2));
+                    ui.add_space(10.0);
+                    ui.label(caps(ui, self.t("Amount, NTH", "Сумма, NTH")));
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(!reviewing && !self.send.all, |ui| {
+                            let hint = if self.send.all { self.t("everything", "всё") } else { "0.0" };
+                            kit::field(ui, &mut self.send.amount, 200.0_f32.min(w), hint)
+                        });
+                        let (label, tip) = (
+                            self.t("Send everything", "Отправить всё"),
+                            self.t(
+                                "Every spendable coin goes; the fee is taken from the amount and nothing comes back as change.",
+                                "Уходят все доступные монеты; комиссия вычитается из суммы, сдачи нет.",
+                            ),
+                        );
+                        ui.add_enabled_ui(!reviewing, |ui| {
+                            ui.checkbox(&mut self.send.all, label).on_hover_text(tip);
+                        });
+                    });
+                    if self.send.all {
+                        ui.label(
+                            RichText::new(if ru {
+                                format!("Доступно {} NTH; получатель получит это минус комиссию.", coins(s.spendable))
+                            } else {
+                                format!("{} NTH available; the recipient gets that minus the fee.", coins(s.spendable))
+                            })
+                            .color(p.muted)
+                            .size(12.5),
+                        );
+                    }
+                    ui.add_space(10.0);
+                    ui.label(caps(ui, self.t("Note (optional, visible to everyone)", "Заметка (необязательно, видна всем)")));
                     ui.add_enabled_ui(!reviewing, |ui| kit::field(ui, &mut self.send.memo, w, ""));
-                    ui.add_space(8.0);
+                    // The file.
+                    ui.add_space(10.0);
+                    match &self.send.file {
+                        None => {
+                            ui.horizontal_wrapped(|ui| {
+                                pick_file = ui.add_enabled_ui(!reviewing, |ui| kit::btn(ui, self.t("Attach a file or picture…", "Прикрепить файл или картинку…"), Tone::Plain, true).clicked()).inner;
+                                ui.label(RichText::new(self.t("or drop it on the window", "или перетащите его в окно")).color(p.muted).size(12.5));
+                            });
+                        }
+                        Some(f) => {
+                            egui::Frame::new().fill(p.raise).corner_radius(6).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.label(kit::sans_strong(&f.attachment.name, 13.5));
+                                        let how = match f.reencoded {
+                                            Some((w, h, _)) => {
+                                                if ru {
+                                                    format!("{} → {} · уменьшено до {w}×{h}", media::size_text(f.original_bytes), media::size_text(f.memo.len()))
+                                                } else {
+                                                    format!("{} → {} · scaled to {w}×{h}", media::size_text(f.original_bytes), media::size_text(f.memo.len()))
+                                                }
+                                            }
+                                            None if f.memo.len() + 64 < f.original_bytes => {
+                                                format!("{} → {} {}", media::size_text(f.original_bytes), media::size_text(f.memo.len()), self.t("compressed", "после сжатия"))
+                                            }
+                                            None => media::size_text(f.memo.len()),
+                                        };
+                                        ui.label(mono(how, 12.5).color(p.muted));
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        drop_file = ui.add_enabled_ui(!reviewing, |ui| kit::btn(ui, self.t("Remove", "Убрать"), Tone::Plain, true).clicked()).inner;
+                                    });
+                                });
+                            });
+                        }
+                    }
+                    ui.label(
+                        RichText::new(self.t(
+                            "Pictures are made smaller to fit; other files must fit in 32 KB after compression. Notes and files stay in the chain for good and anyone can read them.",
+                            "Картинки уменьшаются сами; другие файлы должны уместиться в 32 КБ после сжатия. Заметки и файлы навсегда остаются в цепочке, и их может прочитать любой.",
+                        ))
+                        .color(p.muted)
+                        .size(12.0),
+                    );
+                    // The fee.
+                    ui.add_space(10.0);
+                    ui.label(caps(ui, self.t("Fee", "Комиссия")));
+                    let speeds = [
+                        (Speed::Slow, self.t("Slow", "Медленная"), true),
+                        (Speed::Normal, self.t("Normal", "Обычная"), true),
+                        (Speed::Fast, self.t("Fast", "Быстрая"), true),
+                        (Speed::Custom, self.t("Custom", "Своя"), true),
+                    ];
+                    ui.add_enabled_ui(!reviewing, |ui| kit::seg(ui, &mut self.send.speed, &speeds));
+                    let minutes = |blocks: u64| (blocks * spacing).div_ceil(60);
+                    let line = match self.send.speed {
+                        Speed::Slow => Some((s.fee_rates[0], minutes(6))),
+                        Speed::Normal => Some((s.fee_rates[1], minutes(2))),
+                        Speed::Fast => Some((s.fee_rates[2], minutes(1))),
+                        Speed::Custom => None,
+                    };
+                    match line {
+                        Some((rate, min)) => {
+                            let text = if ru {
+                                format!("{rate} единиц за 1000 байт · обычно в течение ~{min} мин")
+                            } else {
+                                format!("{rate} units per 1000 bytes · usually within ~{min} min")
+                            };
+                            ui.label(RichText::new(text).color(p.muted).size(12.5));
+                        }
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.add_enabled_ui(!reviewing, |ui| kit::field(ui, &mut self.send.custom_rate, 120.0, &s.fee_rates[1].to_string()));
+                                ui.label(
+                                    RichText::new(if ru {
+                                        format!("единиц за 1000 байт; сейчас обычная {}, быстрая {}", s.fee_rates[1], s.fee_rates[2])
+                                    } else {
+                                        format!("units per 1000 bytes; now normal {}, fast {}", s.fee_rates[1], s.fee_rates[2])
+                                    })
+                                    .color(p.muted)
+                                    .size(12.5),
+                                );
+                            });
+                        }
+                    }
+                    ui.add_space(12.0);
                     if let Some(q) = &self.send.quote {
-                        let amount = engine::parse_amount(&self.send.amount).unwrap_or(0);
-                        kit::stats(ui, &[(texts.3, coins(q.fee), if self.send.repriced.is_some() { p.orange } else { p.text }), (texts.4, coins(amount + q.fee), p.green)]);
+                        kit::stats(
+                            ui,
+                            &[
+                                (self.t("Recipient gets", "Получатель получит"), coins(q.amount), p.text),
+                                (self.t("Fee", "Комиссия"), coins(q.fee), if self.send.repriced.is_some() { p.orange } else { p.text }),
+                                (self.t("Total", "Итого"), coins(q.amount + q.fee), p.green),
+                            ],
+                        );
                         if let Some((old, new)) = self.send.repriced {
-                            let text = if self.ru() {
+                            let text = if ru {
                                 format!("Комиссия пересчитана: {} → {} NTH (изменилась ставка сети или монеты). Проверьте и подтвердите.", coins(old), coins(new))
                             } else {
                                 format!("Fee updated: {} → {} NTH (the network rate or the coins changed). Check it and confirm.", coins(old), coins(new))
                             };
-                            ui.label(RichText::new(text).color(p.orange).size(11.5));
-                        } else {
+                            ui.label(RichText::new(text).color(p.orange).size(12.5));
+                        }
+                        // A fee out of proportion is almost always a typo.
+                        if q.fee.saturating_mul(20) > q.amount || q.rate > s.fee_rates[2].saturating_mul(10) {
                             ui.label(
-                                RichText::new(
-                                    self.t("The fee follows the network: it is recalculated while you review.", "Комиссия следует за сетью: она пересчитывается, пока вы проверяете платёж."),
-                                )
-                                .color(p.muted)
-                                .size(11.5),
+                                RichText::new(self.t(
+                                    "The fee is high for this payment. Check the fee setting before you confirm.",
+                                    "Комиссия велика для этого платежа. Проверьте настройку комиссии перед подтверждением.",
+                                ))
+                                .color(p.orange)
+                                .size(12.5),
                             );
                         }
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if kit::btn(ui, texts.1, Tone::Green, true).clicked() {
+                        ui.label(RichText::new(self.t("Payments cannot be undone once sent.", "Отправленный платёж нельзя отменить.")).color(p.muted).size(12.5));
+                        if sealed {
+                            let hint = self.t("Wallet password", "Пароль кошелька");
+                            let r = security::secret_field(ui, &mut self.send.password, 280.0_f32.min(w), hint);
+                            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 action = Some(true);
                             }
-                            if kit::btn(ui, texts.2, Tone::Plain, true).clicked() {
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if kit::btn(ui, self.t("Confirm and send", "Подтвердить и отправить"), Tone::Green, !sealed || !self.send.password.is_empty()).clicked() {
+                                action = Some(true);
+                            }
+                            if kit::btn(ui, self.t("Cancel", "Отмена"), Tone::Plain, true).clicked() {
                                 action = Some(false);
                             }
                         });
-                    } else if kit::btn(ui, texts.0, Tone::Green, true).clicked() {
+                    } else if kit::btn(ui, self.t("Review payment", "Проверить платёж"), Tone::Green, true).clicked() {
                         action = Some(true);
                     }
                     if let Some((is_err, text)) = &self.send.note {
-                        ui.label(RichText::new(text).color(if *is_err { p.pink } else { p.green }));
+                        ui.label(RichText::new(text).color(if *is_err { p.pink } else { p.green }).size(13.0));
                     }
                 })
             },
         );
+        if pick_file && let Some(path) = rfd::FileDialog::new().set_title(self.t("Attach a file", "Прикрепить файл")).pick_file() {
+            self.attach(&path);
+        }
+        if drop_file {
+            self.send.file = None;
+        }
         if repriced_now && action == Some(true) {
             action = None; // the click was on the old fee
         }
         match (action, self.send.quote.is_some()) {
             (Some(true), true) => {
+                if sealed && !engine::check_password(&self.dir, &self.send.password) {
+                    self.send.password = Default::default();
+                    self.send.note = Some((true, engine::PasswordError::Wrong.text(self.cfg.lang)));
+                    return;
+                }
                 let q = self.send.quote.take().expect("quote");
-                self.send.note = Some(match core.send_quote(q) {
+                let (amount, fee) = (q.amount, q.fee);
+                match core.send_quote(q) {
                     Ok(id) => {
-                        self.send = SendForm::default();
-                        (false, format!("{} {}…", self.t("Sent. Transaction", "Отправлено. Транзакция"), &id[..16]))
+                        self.send = SendForm { speed: self.send.speed, custom_rate: std::mem::take(&mut self.send.custom_rate), ..SendForm::default() };
+                        let text = if ru { format!("Отправлено. Транзакция {}…", &id[..16]) } else { format!("Sent. Transaction {}…", &id[..16]) };
+                        self.send.note = Some((false, text.clone()));
+                        self.notes.push(
+                            Kind::Good,
+                            if ru { format!("Отправлено {} NTH", coins(amount)) } else { format!("Sent {} NTH", coins(amount)) },
+                            if ru {
+                                format!("Комиссия {} NTH. Ждёт подтверждения в блоке.", coins(fee))
+                            } else {
+                                format!("Fee {} NTH. Waiting to be confirmed in a block.", coins(fee))
+                            },
+                        );
                     }
-                    Err(e) => (true, e.text(self.cfg.lang)),
-                });
+                    Err(e) => {
+                        self.send.password = Default::default();
+                        let text = e.text(self.cfg.lang);
+                        self.notes.push(Kind::Error, self.t("Not sent", "Не отправлено"), text.clone());
+                        self.send.note = Some((true, text));
+                    }
+                }
             }
             (Some(true), false) => {
                 self.send.note = None;
-                match core.prepare_send(&self.send.to, &self.send.amount, &self.send.memo) {
+                match self.price(core) {
                     Ok(q) => {
-                        self.send.priced_at = (s.fee_rate, s.height);
+                        self.send.priced_at = (self.rate_now(s), s.height);
                         self.send.repriced = None;
                         self.send.quote = Some(q);
                     }
-                    Err(e) => self.send.note = Some((true, e.text(self.cfg.lang))),
+                    Err(e) => self.send.note = Some((true, e)),
                 }
             }
-            (Some(false), _) => {
-                self.send.quote = None;
-                self.send.repriced = None;
-            }
+            (Some(false), _) => self.send.forget(),
             _ => {}
         }
     }
 
-    fn activity_panel(&self, ui: &mut egui::Ui, s: &engine::Snapshot) {
+    /// Seconds between nonblocks on this network.
+    fn net_params_spacing(&self, core: &Core) -> u64 {
+        core.net.params.target_spacing_secs.max(1)
+    }
+
+    fn activity_panel(&mut self, ui: &mut egui::Ui, s: &engine::Snapshot) {
         let p = pal(ui);
         let narrow = ui.available_width() < NARROW;
+        let mut picked = None;
+        let mut go = None;
         kit::panel(
             ui,
             Some(self.t("Activity", "Операции")),
             |_| {},
             |ui| {
                 if s.activity.is_empty() {
-                    kit::pad(ui, |ui| ui.label(kit::muted(ui, self.t("Nothing yet. Start mining or receive coins.", "Пока пусто. Включите майнинг или получите монеты."))));
+                    kit::pad(ui, |ui| {
+                        kit::icon(ui, icons::INBOX, 28.0, p.muted);
+                        ui.label(kit::sans_strong(self.t("No payments yet", "Платежей пока нет"), 15.0));
+                        ui.label(kit::muted(
+                            ui,
+                            self.t("Share your address to get paid, or mine to earn the first coins.", "Дайте свой адрес, чтобы вам заплатили, или майните, чтобы заработать первые монеты."),
+                        ));
+                        ui.horizontal_wrapped(|ui| {
+                            if kit::btn(ui, self.t("Show my address", "Показать мой адрес"), Tone::Green, true).clicked() {
+                                go = Some(true);
+                            }
+                            if kit::btn(ui, self.t("Start mining", "Начать майнинг"), Tone::Plain, true).clicked() {
+                                go = Some(false);
+                            }
+                        });
+                    });
                     return;
                 }
                 let rows = s
@@ -1679,23 +2126,26 @@ impl App {
                         } else {
                             p.green
                         };
-                        let mut cells = vec![mono_strong(word.to_uppercase(), 10.0).color(color), mono(format!("{sign}{}", coins(r.amount)), 11.5).color(money)];
+                        let mut cells = vec![kit::sans_strong(word, 12.5).color(color), mono(format!("{sign}{}", coins(r.amount)), 12.5).color(money)];
                         if !narrow {
+                            let file = r.attachment.as_ref().map(|a| format!("{}: {} ", self.t("File", "Файл"), a.name)).unwrap_or_default();
                             let detail = if !r.memo.is_empty() {
-                                r.memo.clone()
+                                format!("{file}{}", r.memo)
+                            } else if !file.is_empty() {
+                                file
                             } else if !r.counterparty.is_empty() {
                                 r.counterparty.clone()
                             } else {
                                 "—".into()
                             };
-                            cells.push(RichText::new(detail).color(p.muted).size(11.5));
+                            cells.push(RichText::new(detail).color(if r.attachment.is_some() { p.text } else { p.muted }).size(12.5));
                         }
                         let when = match (r.height, r.time) {
                             (Some(_), Some(t)) if r.confirmations >= 6 => ago(t, self.ru()),
                             (Some(_), _) => format!("{}/6", r.confirmations),
                             _ => self.t("pending", "ожидает").to_string(),
                         };
-                        cells.push(mono(when, 11.5).color(if r.height.is_none() { p.orange } else { p.muted }));
+                        cells.push(mono(when, 12.5).color(if r.height.is_none() { p.orange } else { p.muted }));
                         cells
                     })
                     .collect();
@@ -1704,9 +2154,28 @@ impl App {
                     cols.push(col(self.t("Counterparty / note", "Кому-от кого / заметка"), 3.0, false));
                 }
                 cols.push(col(self.t("Age", "Когда"), 0.9, true));
-                kit::table(ui, &cols, rows);
+                picked = kit::table_pick(ui, &cols, rows, true);
+                kit::pad(ui, |ui| {
+                    ui.label(
+                        RichText::new(self.t(
+                            "Click a payment for its details, the full transaction id and any file sent with it.",
+                            "Нажмите на платёж, чтобы увидеть детали, полный номер транзакции и приложенный файл.",
+                        ))
+                        .color(p.muted)
+                        .size(12.0),
+                    )
+                });
             },
         );
+        if let Some(i) = picked {
+            self.media.open = s.activity.get(i).map(|r| r.txid.clone());
+            self.media.note = None;
+        }
+        match go {
+            Some(true) => self.wallet_view = WalletView::Receive,
+            Some(false) => self.tab = Tab::Mining,
+            None => {}
+        }
     }
 
     // ── Mining ──
@@ -1738,7 +2207,7 @@ impl App {
                 kit::pad(ui, |ui| {
                     let r = ui.horizontal(|ui| {
                         kit::dot(ui, dot);
-                        ui.label(mono(gpu_text, 11.5));
+                        ui.label(mono(gpu_text, 12.5));
                     });
                     if !why.is_empty() {
                         r.response.on_hover_text(why);
@@ -1815,7 +2284,7 @@ impl App {
                 self.t("Rewards are paid to your address. Mined coins can be spent after some blocks.", "Награды идут на ваш адрес. Намайненные монеты можно тратить через несколько блоков."),
             )
             .color(p.muted)
-            .size(11.5),
+            .size(12.5),
         );
     }
 
@@ -1851,14 +2320,14 @@ impl App {
                         ui.label(caps(ui, texts.2));
                         for (i, c) in self.cfg.connect.iter().enumerate() {
                             ui.horizontal(|ui| {
-                                ui.label(mono(c, 11.5));
+                                ui.label(mono(c, 12.5));
                                 if kit::btn(ui, "✕", Tone::Pink, true).clicked() {
                                     remove = Some(i);
                                 }
                             });
                         }
                     }
-                    ui.label(RichText::new(texts.3).color(p.muted).size(11.5));
+                    ui.label(RichText::new(texts.3).color(p.muted).size(12.5));
                 })
             },
         );
@@ -1880,25 +2349,121 @@ impl App {
             self.cfg.connect.remove(i);
             self.cfg.save(&self.dir);
         }
+        self.reach_panel(ui, core, s);
+        self.bans_panel(ui, core, s);
+    }
+
+    /// Whether other nodes can dial this one, and where.
+    fn reach_panel(&mut self, ui: &mut egui::Ui, core: &Core, s: &engine::Snapshot) {
+        let p = pal(ui);
+        let ru = self.ru();
+        let (color, text) = match (&core.listen, &core.listen_error) {
+            (Some(a), _) => (
+                p.green,
+                if ru {
+                    format!("Узел принимает подключения на {a}. Из интернета он доступен, если порт {} перенаправлен на этот компьютер на роутере.", a.port())
+                } else {
+                    format!("The node accepts connections on {a}. From the internet it is reachable when port {} is forwarded to this computer on the router.", a.port())
+                },
+            ),
+            (None, Some(e)) => (
+                p.orange,
+                if ru {
+                    format!("Входящие подключения не работают: {e}. Порт занят другой программой; смените адрес в «Настройках».")
+                } else {
+                    format!("Incoming connections are off: {e}. Another program holds the port; change the address in Settings.")
+                },
+            ),
+            (None, None) => (
+                p.muted,
+                self.t(
+                    "Incoming connections are off. The node only dials out. Turn them on in Settings to help the network.",
+                    "Входящие подключения выключены, узел только подключается сам. Включите их в «Настройках», чтобы помогать сети.",
+                )
+                .to_string(),
+            ),
+        };
+        // `s` is the snapshot this frame already holds locked; locking it again would hang.
+        let inbound = s.peers.iter().filter(|x| x.2).count();
+        kit::panel(
+            ui,
+            Some(self.t("Reachability", "Доступность")),
+            |_| {},
+            |ui| {
+                kit::pad(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        kit::dot(ui, color);
+                        ui.add(egui::Label::new(RichText::new(text).size(13.0)).wrap());
+                    });
+                    ui.label(RichText::new(if ru { format!("Входящих пиров сейчас: {inbound}.") } else { format!("Peers that dialled in now: {inbound}.") }).color(p.muted).size(12.5));
+                })
+            },
+        );
+    }
+
+    /// Addresses the node refuses for a while, and why.
+    fn bans_panel(&mut self, ui: &mut egui::Ui, core: &Core, s: &engine::Snapshot) {
+        let p = pal(ui);
+        let ru = self.ru();
+        let mut unban = None;
+        let title = format!("{} · {}", self.t("Banned addresses", "Заблокированные адреса"), s.bans.len());
+        kit::panel(
+            ui,
+            Some(&title),
+            |_| {},
+            |ui| {
+                if s.bans.is_empty() {
+                    kit::pad(ui, |ui| {
+                        kit::empty(
+                            ui,
+                            icons::SHIELD_CHECK,
+                            self.t("None. A node that breaks the rules is shut out for a day and shows up here.", "Нет. Узел, нарушающий правила, блокируется на сутки и появляется здесь."),
+                        )
+                    });
+                    return;
+                }
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 8)).show(ui, |ui| {
+                    for (ip, until, why) in &s.bans {
+                        ui.horizontal(|ui| {
+                            ui.label(mono(ip.to_string(), 12.5));
+                            ui.label(RichText::new(format!("{} · {} {} UTC", why, self.t("until", "до"), time_text(*until))).color(p.muted).size(12.5));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if kit::btn(ui, self.t("Unban", "Разблокировать"), Tone::Plain, true).clicked() {
+                                    unban = Some(*ip);
+                                }
+                            });
+                        });
+                    }
+                });
+            },
+        );
+        if let Some(ip) = unban {
+            core.unban(ip);
+            self.notes.push(Kind::Info, if ru { format!("{ip} разблокирован") } else { format!("{ip} unbanned") }, String::new());
+        }
     }
 
     // ── Settings ──
 
     fn settings_tab(&mut self, ui: &mut egui::Ui, core: &Core) {
-        ui.spacing_mut().item_spacing.y = 12.0;
+        ui.spacing_mut().item_spacing.y = 16.0;
         if ui.available_width() >= WIDE {
             ui.columns(2, |c| {
-                c[0].spacing_mut().item_spacing.y = 12.0;
-                c[1].spacing_mut().item_spacing.y = 12.0;
+                c[0].spacing_mut().item_spacing.y = 16.0;
+                c[1].spacing_mut().item_spacing.y = 16.0;
+                self.security_panel(&mut c[0]);
                 self.look_panel(&mut c[0]);
                 self.start_panel(&mut c[0]);
                 self.network_panel(&mut c[1]);
+                self.updates_panel(&mut c[1]);
                 self.data_panel(&mut c[1], core);
             });
         } else {
+            self.security_panel(ui);
             self.look_panel(ui);
             self.start_panel(ui);
             self.network_panel(ui);
+            self.updates_panel(ui);
             self.data_panel(ui, core);
         }
     }
@@ -1913,7 +2478,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.label(kit::sans_strong(label, 13.0));
                     if !hint.is_empty() {
-                        ui.label(RichText::new(hint).color(p.muted).size(11.5));
+                        ui.label(RichText::new(hint).color(p.muted).size(12.5));
                     }
                     control(ui);
                 });
@@ -1922,7 +2487,7 @@ impl App {
                     ui.set_max_width(ui.available_width() * 0.5);
                     ui.label(kit::sans_strong(label, 13.0));
                     if !hint.is_empty() {
-                        ui.label(RichText::new(hint).color(p.muted).size(11.5));
+                        ui.label(RichText::new(hint).color(p.muted).size(12.5));
                     }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), control);
@@ -2003,12 +2568,42 @@ impl App {
                 .replace("9000", &port),
         );
         let listen_hint = format!("0.0.0.0:{port}");
+        let mut pick = self.net;
+        let mut nets = vec![(Network::Mainnet, self.t("Main", "Основная"), true), (Network::Testnet, self.t("Test", "Тестовая"), true)];
+        if self.net == Network::Regtest {
+            nets.push((Network::Regtest, self.t("Local test", "Локальная"), true));
+        }
+        let (mut confirm, mut cancel) = (false, false);
         kit::panel(
             ui,
             Some(self.t("Network", "Сеть")),
             |_| {},
             |ui| {
                 kit::pad(ui, |ui| {
+                    Self::setting(
+                        ui,
+                        self.t("Which network", "Какая сеть"),
+                        self.t(
+                            "The test network has coins of no value, for trying things out. The wallet is the same on both.",
+                            "В тестовой сети монеты ничего не стоят, она для проб. Кошелёк в обеих сетях один и тот же.",
+                        ),
+                        |ui| {
+                            kit::seg(ui, &mut pick, &nets);
+                        },
+                    );
+                    if let Some(to) = self.switch_to {
+                        let text = if self.ru() {
+                            format!("Узел остановится и запустится в сети «{}». Цепочки сетей хранятся отдельно, ничего не удаляется.", to.name())
+                        } else {
+                            format!("The node stops and starts again on {}. Each network keeps its own chain; nothing is deleted.", to.name())
+                        };
+                        ui.label(RichText::new(text).color(p.orange).size(12.5));
+                        ui.horizontal(|ui| {
+                            confirm = kit::btn(ui, self.t("Switch and restart", "Переключить и перезапустить"), Tone::Orange, true).clicked();
+                            cancel = kit::btn(ui, self.t("Cancel", "Отмена"), Tone::Plain, true).clicked();
+                        });
+                    }
+                    kit::hline(ui);
                     Self::setting(ui, texts.0, &texts.1, |ui| done |= kit::seg(ui, &mut self.cfg.incoming, &opts));
                     if self.cfg.incoming {
                         kit::hline(ui);
@@ -2024,6 +2619,15 @@ impl App {
         );
         if done {
             self.cfg.save(&self.dir);
+        }
+        if pick != self.net {
+            self.switch_to = Some(pick);
+        }
+        if cancel {
+            self.switch_to = None;
+        }
+        if confirm {
+            self.switch_go = self.switch_to.take();
         }
     }
 
@@ -2047,7 +2651,7 @@ impl App {
             |ui| {
                 kit::pad(ui, |ui| {
                     ui.label(caps(ui, self.t("Folder", "Папка")));
-                    ui.add(egui::Label::new(mono(dir.display().to_string(), 11.5)).wrap());
+                    ui.add(egui::Label::new(mono(dir.display().to_string(), 12.5)).wrap());
                     if kit::btn(ui, open, Tone::Plain, true).clicked() {
                         open_folder(&dir);
                     }
@@ -2055,13 +2659,13 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     for (k, v, c) in rows {
                         ui.horizontal(|ui| {
-                            ui.label(mono(k, 11.5).color(p.muted));
+                            ui.label(mono(k, 12.5).color(p.muted));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(mono(v, 11.5).color(c));
+                                ui.label(mono(v, 12.5).color(c));
                             });
                         });
                     }
-                    ui.label(RichText::new(note).color(p.muted).size(11.5));
+                    ui.label(RichText::new(note).color(p.muted).size(12.5));
                 })
             },
         );
@@ -2085,10 +2689,10 @@ impl App {
                         .take(if wide { ((height - 90.0) / 30.0).max(6.0) as usize } else { 12 })
                         .map(|b| {
                             vec![
-                                mono_strong(b.height.to_string(), 11.5),
-                                mono(time_text(b.time), 11.5).color(p.muted),
-                                mono(b.txs.to_string(), 11.5),
-                                if b.mine { mono_strong(self.t("YOURS", "ВАШ"), 10.0).color(p.green) } else { mono(&b.hash[..8], 11.5).color(p.muted) },
+                                mono_strong(b.height.to_string(), 12.5),
+                                mono(time_text(b.time), 12.5).color(p.muted),
+                                mono(b.txs.to_string(), 12.5),
+                                if b.mine { kit::sans_strong(self.t("Yours", "Ваш"), 12.5).color(p.green) } else { mono(&b.hash[..8], 12.5).color(p.muted) },
                             ]
                         })
                         .collect();
@@ -2116,7 +2720,7 @@ fn log_lines(ui: &mut egui::Ui, s: &engine::Snapshot, height: f32, limit: usize,
         egui::ScrollArea::vertical().id_salt(("log", limit == usize::MAX)).max_height(height).min_scrolled_height(height).stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             if s.log.is_empty() {
-                ui.label(mono("…", 11.5).color(p.muted));
+                ui.label(mono("…", 12.5).color(p.muted));
             }
             let skip = s.log.len().saturating_sub(limit);
             for line in s.log.iter().skip(skip) {
@@ -2129,11 +2733,11 @@ fn log_lines(ui: &mut egui::Ui, s: &engine::Snapshot, height: f32, limit: usize,
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(mono(clock(line.time), 11.5).color(p.muted));
+                    ui.label(mono(clock(line.time), 12.5).color(p.muted));
                     let text = if ru { &line.ru } else { &line.text };
                     let (first, rest) = text.split_once(' ').unwrap_or((text, ""));
-                    ui.label(mono_strong(first, 11.5).color(word_color));
-                    ui.label(mono(rest, 11.5).color(text_color));
+                    ui.label(mono_strong(first, 12.5).color(word_color));
+                    ui.label(mono(rest, 12.5).color(text_color));
                 });
             }
         });

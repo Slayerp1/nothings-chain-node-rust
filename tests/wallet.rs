@@ -142,6 +142,35 @@ fn several_addresses_spend_together() {
     }
 }
 
+/// "Send all" spends every spendable coin into one output and leaves nothing behind; the
+/// fee is exactly what that transaction's size costs, and the result is valid.
+#[test]
+fn send_all_empties_the_wallet_in_one_output() {
+    use nothings_chain::tx::TxOut;
+    let p = regtest();
+    let w = Wallet::from_phrase(ZERO_PHRASE).unwrap().with_addresses(2);
+    let coin = |n: u8, lock, coinbase, height| (OutPoint { txid: [n; 32], vout: 0 }, UtxoEntry { out: TxOut { value: COIN, lock }, height, coinbase });
+    // Two spendable coins, one still maturing, one already spent by a waiting payment.
+    let utxos = [coin(1, w.lock_at(0), false, 1), coin(2, w.lock_at(1), false, 1), coin(3, w.lock_at(0), true, 49), coin(4, w.lock_at(0), false, 1)];
+    let busy = HashSet::from([utxos[3].0]);
+    let dust = MempoolConfig::for_params(&p).dust_limit;
+    let mut pst = w.plan_send_all(&p, &utxos, &busy, 50, [8; 32], DEFAULT_MIN_FEE_PER_KB, dust, b"all of it").unwrap();
+    assert_eq!(pst.tx.inputs.len(), 2, "never a maturing or reserved coin");
+    assert_eq!(pst.tx.outputs.len(), 1, "no change");
+    assert_eq!(pst.tx.outputs[0].lock, [8; 32]);
+    w.sign_pst(&mut pst, &p);
+    let size = pst.tx.encode().len();
+    let fee = 2 * COIN - pst.tx.outputs[0].value;
+    assert!(fee >= nothings_chain::mempool::fee_for(size, DEFAULT_MIN_FEE_PER_KB), "the fee covers the signed size: {fee} for {size} bytes");
+    for i in 0..pst.tx.inputs.len() {
+        assert!(pst.tx.verify_input(i, p.chain_id, &pst.amounts), "input {i}");
+    }
+    // Nothing to spend, or not enough to pay the fee and the dust limit.
+    assert!(matches!(w.plan_send_all(&p, &[], &busy, 50, [8; 32], 10, dust, b""), Err(WalletError::Insufficient { have: 0, .. })));
+    let crumbs = [(OutPoint { txid: [9; 32], vout: 0 }, UtxoEntry { out: TxOut { value: dust, lock: w.lock() }, height: 1, coinbase: false })];
+    assert!(matches!(w.plan_send_all(&p, &crumbs, &busy, 50, [8; 32], 10, dust, b""), Err(WalletError::Insufficient { .. })));
+}
+
 #[test]
 fn spending_errors_are_plain() {
     let p = regtest();

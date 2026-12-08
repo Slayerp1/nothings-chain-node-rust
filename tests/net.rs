@@ -105,7 +105,9 @@ fn wait_until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
     panic!("timed out waiting for: {what}");
 }
 
-/// Fees below were chosen for ~170-byte transactions; a hybrid-signed input is ~3.9 KB.
+/// Fees below were first written for ~170-byte transactions and are scaled by this. A
+/// hybrid-signed input is now about 37 KB, so at the default floor (10 units per kB) a
+/// one-input payment needs about 400 units: every fee here clears it except a zero one.
 const FEE_SCALE: u64 = 24;
 
 fn spend_cb(cb: &Nonblock, to: &Keypair, fee: u64) -> Transaction {
@@ -539,6 +541,22 @@ fn inbound_connections_per_address_are_limited() {
 }
 
 #[test]
+fn a_second_connection_from_the_same_node_is_closed() {
+    let da = tempfile::tempdir().unwrap();
+    let a = start(da.path(), &[], config());
+    let addr = a.local_addr().unwrap();
+    let mut first = Raw::connect(addr);
+    first.handshake(77);
+    // The same nonce from the same address: the same node twice. (From another address
+    // it would be let in: a nonce is no proof of who sent it.)
+    let mut second = Raw::connect(addr);
+    second.send(&Raw::version(77));
+    assert!(second.is_dropped(3), "a duplicate from one address is closed");
+    first.send(&Message::Ping(5));
+    assert!(matches!(first.recv(3), Ok(Some(Message::Pong(5)))), "the first connection stays");
+}
+
+#[test]
 fn a_node_that_dials_itself_hangs_up() {
     let da = tempfile::tempdir().unwrap();
     let a = start(da.path(), &[], config());
@@ -931,7 +949,8 @@ fn a_below_floor_parent_and_its_paying_child_get_in_whichever_order_they_arrive(
     for order in ["parent first", "child first"] {
         let da = tempfile::tempdir().unwrap();
         let a = start(da.path(), &blocks, config());
-        let parent = spend_cb(&blocks[0], &key(2), 50); // far below the floor on its own
+        let parent = spend_cb(&blocks[0], &key(2), 0); // below the floor on its own
+        assert!(MempoolConfig::for_params(&params()).min_fee_per_kb > 0);
         let child = spend_out(&parent, &key(2), &key(3), 50_000);
         let mut r = Raw::connect(a.local_addr().unwrap());
         r.handshake(71);
@@ -1601,4 +1620,27 @@ fn the_height_shown_for_a_peer_follows_it_as_it_syncs() {
     wait_until("B syncs", 20, || height(&b) == 12);
     wait_until("A shows B at 12", 10, || a.peers().iter().any(|(_, h, inbound)| *inbound && *h == 12));
     assert!(b.peers().iter().any(|(_, h, inbound)| !inbound && *h == 12), "B shows A at 12");
+}
+
+#[test]
+fn the_miner_mines_on_when_the_mempool_is_out_of_step_with_the_chain() {
+    // Found in the 2026-12 audit: a template that failed its dry run was rebuilt
+    // unchanged forever, so one bad mempool entry stopped mining for good.
+    let mut gen_chain = memory_chain();
+    let blocks = generate(&mut gen_chain, 20, 0);
+    let da = tempfile::tempdir().unwrap();
+    let node = start(da.path(), &blocks, NodeConfig { listen: None, ..config() });
+    let waiting = spend_cb(&blocks[0], &key(2), 1000);
+    node.submit_tx(waiting.clone()).unwrap();
+    // A nonblock spending the same coin elsewhere reaches the chain behind the mempool's back.
+    let rival = spend_cb(&blocks[0], &key(3), 2000);
+    let fees = 2000 * FEE_SCALE;
+    let nb = node.with_chain(|pc| mine_on(pc.chain(), pc.chain().tip_hash(), pc.chain().height() + 1, 0, vec![rival], fees));
+    node.with_chain(|pc| pc.accept_nonblock(&nb, NOW)).unwrap();
+    assert!(node.with_mempool(|m| m.contains(&waiting.txid())), "the mempool has not heard of it");
+
+    let candidate = nothings_chain::miner::build_candidate(&node, lock(&key(1)), b"test", 0, NOW).expect("a nonblock to mine");
+    assert_eq!(candidate.txs.len(), 1, "only the coinbase while the mempool is re-checked");
+    assert!(!node.with_mempool(|m| m.contains(&waiting.txid())), "the stale payment was dropped");
+    node.shutdown();
 }

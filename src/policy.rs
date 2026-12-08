@@ -119,7 +119,7 @@ impl Branch {
         if n == 0 || n > MAX_KEYS || n * PUBKEY_BYTES > r.remaining() {
             return Err(DecodeError::TooLarge);
         }
-        let mut keys = Vec::with_capacity(n);
+        let mut keys = crate::codec::prealloc(n);
         for _ in 0..n {
             keys.push(r.bytes(PUBKEY_BYTES)?);
         }
@@ -224,7 +224,7 @@ impl Policy {
     pub fn decode(bytes: &[u8]) -> Result<Policy, DecodeError> {
         let mut r = Reader::new(bytes);
         let n = r.count(2 + PUBKEY_BYTES + 9)?;
-        let mut branches = Vec::with_capacity(n);
+        let mut branches = crate::codec::prealloc(n);
         for _ in 0..n {
             branches.push(Branch::read(&mut r)?);
         }
@@ -285,12 +285,12 @@ impl PolicySpend {
         if n > MAX_PATH {
             return Err(DecodeError::TooLarge);
         }
-        let mut path = Vec::with_capacity(n);
+        let mut path = crate::codec::prealloc(n);
         for _ in 0..n {
             path.push(r.array()?);
         }
         let m = usize::from(branch.threshold);
-        let mut sigs = Vec::with_capacity(m);
+        let mut sigs = crate::codec::prealloc(m);
         for _ in 0..m {
             let i = r.u8()?;
             if usize::from(i) >= branch.keys.len() || sigs.last().is_some_and(|(prev, _)| *prev >= i) {

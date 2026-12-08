@@ -509,8 +509,15 @@ fn pruning_deletes_old_files_and_refuses_too_deep_reorgs() {
         assert_eq!(pc.chain().tip_hash(), tip);
         pc.verify_all().unwrap(); // everything that remains is intact
     }
+    // A crash between a pruning commit and the deletion of the files leaves them on
+    // disk: they are removed at the next start.
+    for name in ["nonblk00000.dat", "nonrev00000.dat"] {
+        std::fs::write(dir.path().join("nonblocks").join(name), b"left over").unwrap();
+    }
     // The prune horizon and state survive a restart; shallow reorgs still work.
     let mut pc = PersistentChain::open_with(Params::regtest(), dir.path(), &genesis, NOW, cfg.clone()).unwrap();
+    assert!(!dir.path().join("nonblocks/nonblk00000.dat").exists(), "left-over pruned file removed");
+    assert!(!dir.path().join("nonblocks/nonrev00000.dat").exists());
     assert_eq!(pc.chain().tip_hash(), tip);
     assert!(pc.available_from() > 20);
     let h = pc.chain().height();

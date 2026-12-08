@@ -209,6 +209,40 @@ fn rate_of(fee: u64, size: usize) -> u128 {
     (u128::from(fee) << 64) / (size.max(1) as u128)
 }
 
+/// How soon a payment should be confirmed; sets its fee rate (see `Mempool::fee_rate_for`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeeSpeed {
+    /// Within about six nonblocks.
+    Slow,
+    /// Within about two.
+    Normal,
+    /// In the next one.
+    Fast,
+    /// This many units per 1000 bytes (never below the relay floor).
+    Manual(u64),
+}
+
+impl FeeSpeed {
+    /// `slow`, `normal`, `fast`, or a number of units per 1000 bytes.
+    pub fn parse(s: &str) -> Option<FeeSpeed> {
+        match s.trim() {
+            "slow" => Some(FeeSpeed::Slow),
+            "normal" | "" => Some(FeeSpeed::Normal),
+            "fast" => Some(FeeSpeed::Fast),
+            n => n.parse().ok().filter(|r| *r > 0).map(FeeSpeed::Manual),
+        }
+    }
+
+    pub fn name(&self) -> String {
+        match self {
+            FeeSpeed::Slow => "slow".into(),
+            FeeSpeed::Normal => "normal".into(),
+            FeeSpeed::Fast => "fast".into(),
+            FeeSpeed::Manual(r) => r.to_string(),
+        }
+    }
+}
+
 pub struct Mempool {
     cfg: MempoolConfig,
     entries: HashMap<Hash256, Entry>,
@@ -356,14 +390,6 @@ impl Mempool {
             }
         }
 
-        // Signatures last: they are the expensive part, so a flood of transactions
-        // that pay too little never gets this far.
-        for idx in 0..tx.inputs.len() {
-            if !tx.verify_input(idx, chain.params.chain_id, &amounts) {
-                return Err(MempoolError::BadSignature);
-            }
-        }
-
         // Unconfirmed-chain limits.
         let ancestors = self.collect(&parents, |e| &e.parents);
         if ancestors.len() > self.cfg.max_ancestors {
@@ -376,13 +402,31 @@ impl Mempool {
             }
         }
 
-        // Make room, planning before touching anything: what the replacement
+        // Plan the room it needs before touching anything: what the replacement
         // displaces is already doomed, an ancestor of this transaction is never
         // evicted (it would be left spending a vanished output), and the newcomer
         // must be richer per byte than everything else it pushes out.
         let replaced_bytes: usize = replaced.iter().map(|h| self.entries[h].size).sum();
         let victims =
             if self.bytes - replaced_bytes + size > self.cfg.max_bytes { Some(self.plan_eviction(size, fee, &ancestors, &replaced, replaced_bytes).ok_or(MempoolError::MempoolFull)?) } else { None };
+
+        // Signatures last: they are the expensive part, so a transaction that is
+        // refused anyway (too little fee, too long a chain, no room) never gets here.
+        let parts = tx.sighash_parts(&amounts);
+        for idx in 0..tx.inputs.len() {
+            if !tx.verify_input_with(&parts, idx, chain.params.chain_id) {
+                return Err(MempoolError::BadSignature);
+            }
+        }
+
+        // Nothing can fail from here on. Link the newcomer under its parents first:
+        // removing what it replaces or evicts must not drop a below-floor parent
+        // as childless while the child that pays for it is about to be added.
+        for p in &parents {
+            if let Some(pe) = self.entries.get_mut(p) {
+                pe.children.insert(txid);
+            }
+        }
         let mut replaced_ids: Vec<Hash256> = replaced.iter().copied().collect();
         replaced_ids.sort();
         self.remove_set(&replaced_ids);
@@ -391,12 +435,7 @@ impl Mempool {
                 self.remove_with_descendants(&v);
             }
         }
-
-        for p in &parents {
-            if let Some(pe) = self.entries.get_mut(p) {
-                pe.children.insert(txid);
-            }
-        }
+        debug_assert!(parents.iter().all(|p| self.entries.contains_key(p)), "a parent of the newcomer was removed");
         for input in &tx.inputs {
             self.spent.insert(input.prevout, txid);
         }
@@ -467,7 +506,9 @@ impl Mempool {
         while let Some(h) = stack.pop() {
             if let Some(e) = self.entries.get(&h) {
                 for n in links(e) {
-                    if seen.insert(*n) {
+                    // A link to an id that is not (or not yet) an entry is never
+                    // followed or returned: callers index `entries` with the result.
+                    if self.entries.contains_key(n) && seen.insert(*n) {
                         stack.push(*n);
                     }
                 }
@@ -606,6 +647,18 @@ impl Mempool {
             if fee < required {
                 failure = Some(MempoolError::PackageFeeTooLow { required, paid: fee });
             }
+            // A member below the floor is only worth keeping for a child that pays for
+            // it. One with no child in the pool would stay as free, unpaid relay.
+            if failure.is_none() {
+                for a in &added {
+                    let e = &self.entries[&a.txid];
+                    let own = fee_for(e.size, self.cfg.min_fee_per_kb);
+                    if e.fee < own && e.children.is_empty() {
+                        failure = Some(MempoolError::PackageFeeTooLow { required: own, paid: e.fee });
+                        break;
+                    }
+                }
+            }
         }
         if let Some(e) = failure {
             let mut doomed: Vec<Hash256> = added.iter().map(|a| a.txid).collect();
@@ -621,14 +674,57 @@ impl Mempool {
         Ok(added)
     }
 
+    /// Accept transactions given parents first (a saved mempool, or the payments of a
+    /// nonblock rolled back), keeping child-pays-for-parent pairs: a parent below the
+    /// floor is held back and offered again as a package with the first child that
+    /// pays for it. Returns how many were kept.
+    fn accept_in_order(&mut self, chain: &Chain, txs: Vec<(Transaction, u64)>) -> usize {
+        let mut held: HashMap<Hash256, (Transaction, u64)> = HashMap::new();
+        let mut order: Vec<Hash256> = Vec::new();
+        let mut kept = 0;
+        for (tx, at) in txs {
+            match self.accept(chain, tx.clone(), at) {
+                Ok(_) => kept += 1,
+                Err(MempoolError::FeeTooLow { .. }) if held.len() < 25 => {
+                    let id = tx.txid();
+                    order.push(id);
+                    held.insert(id, (tx, at));
+                }
+                Err(MempoolError::MissingInput) if tx.inputs.iter().any(|i| held.contains_key(&i.prevout.txid)) => {
+                    // The held ancestors it needs, oldest first, then the child.
+                    let mut need: HashSet<Hash256> = HashSet::new();
+                    let mut stack: Vec<Hash256> = tx.inputs.iter().map(|i| i.prevout.txid).filter(|t| held.contains_key(t)).collect();
+                    while let Some(h) = stack.pop() {
+                        if need.insert(h) {
+                            stack.extend(held[&h].0.inputs.iter().map(|i| i.prevout.txid).filter(|t| held.contains_key(t)));
+                        }
+                    }
+                    let mut pkg: Vec<Transaction> = order.iter().filter(|h| need.contains(*h)).map(|h| held[h].0.clone()).collect();
+                    pkg.push(tx);
+                    if let Ok(added) = self.accept_package(chain, pkg, at) {
+                        kept += added.len();
+                        for h in &need {
+                            held.remove(h);
+                        }
+                        order.retain(|h| held.contains_key(h));
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        kept
+    }
+
     // ───────────── chain interaction ─────────────
 
     /// A nonblock was connected: drop what it confirmed and everything that
     /// conflicts with it (spends an output it spent).
     pub fn remove_for_nonblock(&mut self, nb: &Nonblock) {
+        let mut orphaned_parents: Vec<Hash256> = Vec::new();
         for tx in nb.txs.iter().skip(1) {
             let txid = tx.txid();
-            if self.entries.contains_key(&txid) {
+            if let Some(e) = self.entries.get(&txid) {
+                orphaned_parents.extend(e.parents.iter().copied());
                 self.remove_one(&txid);
             }
             for input in &tx.inputs {
@@ -639,6 +735,9 @@ impl Mempool {
                 }
             }
         }
+        // A below-floor parent whose paying child was confirmed without it (it cannot
+        // be, a child needs its parent first, but the bookkeeping does not rely on it).
+        self.drop_orphaned_subfloor(orphaned_parents);
     }
 
     /// Bring the mempool in line with chain changes. Looks at where the chain
@@ -671,9 +770,7 @@ impl Mempool {
             }
             if let Some(nb) = chain.nonblock(h) {
                 restored_any = true;
-                for tx in nb.txs.iter().skip(1) {
-                    let _ = self.accept(chain, tx.clone(), now);
-                }
+                self.accept_in_order(chain, nb.txs.iter().skip(1).map(|tx| (tx.clone(), now)).collect());
             }
         }
         let mut done: HashSet<Hash256> = HashSet::new();
@@ -690,6 +787,24 @@ impl Mempool {
         }
     }
 
+    /// Drop entries that no longer fit the chain (see `drop_invalid`) and any whose
+    /// bookkeeping is broken. The miner calls it when a template fails its dry run.
+    pub fn revalidate(&mut self, chain: &Chain) {
+        self.drop_invalid(chain);
+        // Entries left spending an output that is neither in the pool nor on the chain.
+        let broken: Vec<Hash256> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.tx.inputs.iter().any(|i| !self.entries.contains_key(&i.prevout.txid) && chain.utxo(&i.prevout).is_none()) || e.parents.iter().any(|p| !self.entries.contains_key(p)))
+            .map(|(h, _)| *h)
+            .collect();
+        for h in broken {
+            if self.entries.contains_key(&h) {
+                self.remove_with_descendants(&h);
+            }
+        }
+    }
+
     /// Remove transactions that are no longer valid for the next nonblock (after a
     /// reorganisation): inputs gone or immature again, or a `lock_time` above the next
     /// height because the new chain is shorter. One left in would make every template
@@ -697,6 +812,12 @@ impl Mempool {
     fn drop_invalid(&mut self, chain: &Chain) {
         let next_height = chain.height() + 1;
         let mtp = chain.median_time_past(&chain.tip_hash()).unwrap_or(0);
+        // An entry the chain already confirmed (after lost events) goes on its own:
+        // its children spend outputs that now exist on the chain and stay valid.
+        let confirmed: Vec<Hash256> = self.entries.iter().filter(|(h, e)| (0..e.tx.outputs.len()).any(|v| chain.utxo(&OutPoint { txid: **h, vout: v as u32 }).is_some())).map(|(h, _)| *h).collect();
+        for h in confirmed {
+            self.remove_one(&h);
+        }
         loop {
             let bad: Vec<Hash256> = self
                 .entries
@@ -758,6 +879,19 @@ impl Mempool {
         floor
     }
 
+    /// The fee rate (units per 1000 bytes) for a payment that should get in at `speed`.
+    pub fn fee_rate_for(&self, speed: FeeSpeed) -> u64 {
+        let floor = self.cfg.min_fee_per_kb;
+        match speed {
+            FeeSpeed::Slow => self.estimate_fee_rate(6),
+            FeeSpeed::Normal => self.estimate_fee_rate(2),
+            // A quarter above what the next nonblock takes, and at least twice the floor, so it
+            // stays ahead of payments that arrive after it.
+            FeeSpeed::Fast => self.estimate_fee_rate(1).saturating_mul(5).div_ceil(4).max(floor.saturating_mul(2)),
+            FeeSpeed::Manual(rate) => rate.max(floor),
+        }
+    }
+
     /// Choose transactions for a nonblock by ancestor-package fee rate: a
     /// transaction is judged together with its not-yet-chosen ancestors, so a rich
     /// child can pull a cheap parent in (child-pays-for-parent). Packages go in
@@ -767,8 +901,8 @@ impl Mempool {
         // The unchosen part of `txid`'s ancestor package, with its fee and size.
         let package = |txid: &Hash256, chosen: &HashSet<Hash256>| -> (Vec<Hash256>, u64, usize) {
             let members: Vec<Hash256> = self.collect(&HashSet::from([*txid]), |e| &e.parents).into_iter().filter(|h| !chosen.contains(h)).collect();
-            let fee = members.iter().map(|h| self.entries[h].fee).sum();
-            let size = members.iter().map(|h| self.entries[h].size).sum();
+            let fee = members.iter().filter_map(|h| self.entries.get(h)).map(|e| e.fee).sum();
+            let size = members.iter().filter_map(|h| self.entries.get(h)).map(|e| e.size).sum();
             (members, fee, size)
         };
         let mut chosen: HashSet<Hash256> = HashSet::new();
@@ -966,20 +1100,18 @@ impl Mempool {
             return Err(bad("unknown mempool file format"));
         }
         let n = r.count(12).map_err(|_| bad("count"))?;
-        let mut kept = 0;
+        let mut txs = Vec::new();
         for _ in 0..n {
             let added_at = r.u64().map_err(|_| bad("entry"))?;
             let len = r.u32().map_err(|_| bad("entry"))? as usize;
-            let mut raw = Vec::with_capacity(len.min(1 << 20));
+            let mut raw = Vec::with_capacity(len.min(r.remaining()));
             for _ in 0..len {
                 raw.push(r.u8().map_err(|_| bad("entry"))?);
             }
             let tx = Transaction::decode(&raw).map_err(|_| bad("transaction"))?;
-            if self.accept(chain, tx, added_at.min(now)).is_ok() {
-                kept += 1;
-            }
+            txs.push((tx, added_at.min(now)));
         }
         r.finish().map_err(|_| bad("trailing data"))?;
-        Ok(kept)
+        Ok(self.accept_in_order(chain, txs))
     }
 }

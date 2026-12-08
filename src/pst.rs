@@ -10,6 +10,7 @@
 use crate::armor;
 use crate::codec::{DecodeError, Reader, write_varint};
 use crate::keys::{PUBKEY_BYTES, SIG_BYTES};
+use crate::params::MAX_MONEY;
 use crate::policy::{Branch, MAX_PATH, PolicySpend};
 use crate::tx::{MAX_MEMO_BYTES, MAX_TX_BYTES, OutPoint, Transaction, TxIn, TxOut, Unlock};
 use thiserror::Error;
@@ -41,10 +42,13 @@ pub struct Pst {
 }
 
 impl Pst {
+    /// Input amounts less outputs (0 if the outputs are larger). Never overflows, whatever
+    /// the file says: `decode` refuses amounts past the coin supply, and a `Pst` built in
+    /// memory is summed in 128 bits.
     pub fn fee(&self) -> u64 {
-        let inp: u64 = self.amounts.iter().sum();
-        let out: u64 = self.tx.outputs.iter().map(|o| o.value).sum();
-        inp.saturating_sub(out)
+        let inp: u128 = self.amounts.iter().map(|a| u128::from(*a)).sum();
+        let out: u128 = self.tx.outputs.iter().map(|o| u128::from(o.value)).sum();
+        u64::try_from(inp.saturating_sub(out)).unwrap_or(u64::MAX)
     }
 
     /// Signatures still needed across all inputs.
@@ -66,8 +70,12 @@ impl Pst {
 
     /// Every signature present verifies against this transaction and these amounts.
     pub fn signatures_valid(&self, chain_id: u32) -> bool {
+        if self.amounts.len() != self.tx.inputs.len() {
+            return false;
+        }
+        let parts = self.tx.sighash_parts(&self.amounts);
         self.tx.inputs.iter().enumerate().all(|(idx, input)| {
-            let h = self.tx.sighash(idx, chain_id, &self.amounts);
+            let h = self.tx.sighash_with(&parts, idx, chain_id);
             match &input.unlock {
                 Unlock::Key { pubkey, signature } => signature.is_empty() || crate::keys::verify(pubkey, signature, &h),
                 Unlock::Policy(p) => p.sigs.iter().all(|(k, s)| p.branch.keys.get(usize::from(*k)).is_some_and(|key| crate::keys::verify(key, s, &h))),
@@ -108,7 +116,11 @@ impl Pst {
             return Err(PstError::Incomplete(missing));
         }
         self.tx.check().map_err(|e| PstError::Invalid(e.to_string()))?;
-        if !(0..self.tx.inputs.len()).all(|i| self.tx.verify_input(i, chain_id, &self.amounts)) {
+        if self.amounts.len() != self.tx.inputs.len() {
+            return Err(PstError::BadSignature);
+        }
+        let parts = self.tx.sighash_parts(&self.amounts);
+        if !(0..self.tx.inputs.len()).all(|i| self.tx.verify_input_with(&parts, i, chain_id)) {
             return Err(PstError::BadSignature);
         }
         Ok(self.tx.clone())
@@ -187,7 +199,7 @@ impl Pst {
         }
         let version = r.u32()?;
         let n = r.count(32 + 4 + 8 + 1)?;
-        let (mut inputs, mut amounts) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        let (mut inputs, mut amounts) = (crate::codec::prealloc(n), crate::codec::prealloc(n));
         for _ in 0..n {
             let prevout = OutPoint { txid: r.array()?, vout: r.u32()? };
             amounts.push(r.u64()?);
@@ -212,7 +224,7 @@ impl Pst {
                     if m > usize::from(branch.threshold) {
                         return Err(DecodeError::NonCanonical);
                     }
-                    let mut sigs: Vec<(u8, Vec<u8>)> = Vec::with_capacity(m);
+                    let mut sigs: Vec<(u8, Vec<u8>)> = crate::codec::prealloc(m);
                     for _ in 0..m {
                         let k = r.u8()?;
                         if usize::from(k) >= branch.keys.len() || sigs.last().is_some_and(|(p, _)| *p >= k) {
@@ -236,6 +248,14 @@ impl Pst {
         let memo = r.bytes(memo_len)?;
         let lock_time = r.u32()?;
         r.finish()?;
+        // Amounts come from whoever wrote the file: no amount, and no total of amounts or of
+        // outputs, may exceed every coin there will ever be.
+        fn within(vals: impl Iterator<Item = u64>) -> bool {
+            vals.into_iter().try_fold(0u64, |s, v| s.checked_add(v).filter(|t| *t <= MAX_MONEY)).is_some()
+        }
+        if !within(amounts.iter().copied()) || !within(outputs.iter().map(|o| o.value)) {
+            return Err(DecodeError::TooLarge);
+        }
         Ok(Pst { tx: Transaction { version, inputs, outputs, memo, lock_time }, amounts })
     }
 
