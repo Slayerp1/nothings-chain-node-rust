@@ -2,7 +2,7 @@
 //!
 //! A policy is a list of up to `MAX_BRANCHES` alternative **branches**; any one of them can
 //! spend. A branch asks for
-//! * `threshold` signatures from its `keys` (1..=15 hybrid Ed25519 + ML-DSA-44 keys),
+//! * `threshold` signatures from its `keys` (1..=15 hybrid ML-DSA-87 + SLH-DSA keys),
 //! * optionally the 32-byte secret whose SHA-256 is `hashlock` (atomic swaps, HTLCs),
 //! * optionally an absolute time lock `after` (a height, or a Unix time from
 //!   `LOCKTIME_THRESHOLD` on, compared with the median time past),
@@ -11,7 +11,7 @@
 //! The output's lock is a Merkle root over the branch hashes. Spending reveals only the
 //! branch used and the sibling hashes on its path, so the keys of the other branches are
 //! never published: an attacker who could one day break a signature scheme cannot even
-//! see them. Every key is hybrid, so a signature needs both Ed25519 and ML-DSA-44 to be
+//! see them. Every key is hybrid, so a signature needs both ML-DSA and SLH-DSA to be
 //! broken before it can be forged.
 //!
 //! Everything has exactly one encoding: keys strictly ascending, signatures in key order

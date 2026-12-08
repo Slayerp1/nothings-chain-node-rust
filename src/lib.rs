@@ -1,7 +1,7 @@
 //! Nothings Chain consensus core.
 //!
-//! Integer-only amounts, canonical binary serialization, Ed25519 signatures
-//! bound to a chain id, and strict nonblock validation. No floats and no JSON
+//! Integer-only amounts, canonical binary serialization, double post-quantum
+//! signatures (ML-DSA-87 and SLH-DSA) bound to a chain id, and strict nonblock validation. No floats and no JSON
 //! anywhere in consensus code.
 
 #![forbid(unsafe_code)]

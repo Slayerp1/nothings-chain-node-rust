@@ -1621,8 +1621,8 @@ impl App {
         }
         match (action, self.send.quote.is_some()) {
             (Some(true), true) => {
-                let tx = self.send.quote.take().expect("quote").tx;
-                self.send.note = Some(match core.submit(tx) {
+                let q = self.send.quote.take().expect("quote");
+                self.send.note = Some(match core.send_quote(q) {
                     Ok(id) => {
                         self.send = SendForm::default();
                         (false, format!("{} {}…", self.t("Sent. Transaction", "Отправлено. Транзакция"), &id[..16]))

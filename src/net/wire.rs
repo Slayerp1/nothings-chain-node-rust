@@ -22,7 +22,7 @@ use thiserror::Error;
 
 pub const HEADER_LEN: usize = 24;
 /// 2: the version message carries the listening port.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAX_INV_ITEMS: usize = 5_000;
 pub const MAX_HEADERS: usize = 2_000;
 pub const MAX_LOCATOR: usize = 64;
@@ -30,7 +30,7 @@ pub const MAX_ADDRS: usize = 1_000;
 const ADDR_WIRE_LEN: usize = 16 + 2 + 8;
 pub const MAX_USER_AGENT: usize = 64;
 /// A full nonblock plus framing slack.
-pub const MAX_NONBLOCK_WIRE: usize = 4_100_000;
+pub const MAX_NONBLOCK_WIRE: usize = 8_100_000;
 
 #[derive(Debug, Error)]
 pub enum WireError {
@@ -523,7 +523,7 @@ mod tests {
         assert!(matches!(feed(&frame_with(MAGIC, b"PING", 8, &[0; 8])), Err(WireError::UnknownCommand)));
         // A claimed 100 MB "ping" is refused from the header alone, no payload needed.
         assert!(matches!(feed(&frame_with(MAGIC, b"ping", 100_000_000, &[])[..HEADER_LEN]), Err(WireError::TooLarge)));
-        assert!(matches!(feed(&frame_with(MAGIC, b"nonblock", 4_200_000, &[])[..HEADER_LEN]), Err(WireError::TooLarge)));
+        assert!(matches!(feed(&frame_with(MAGIC, b"nonblock", 8_200_000, &[])[..HEADER_LEN]), Err(WireError::TooLarge)));
         // Bad checksum.
         let mut f = frame_with(MAGIC, b"ping", 8, &[1; 8]);
         f[HEADER_LEN] ^= 1;

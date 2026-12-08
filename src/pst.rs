@@ -16,7 +16,7 @@ use thiserror::Error;
 
 pub const TEXT_PREFIX: &str = "nothings-pst1";
 const MAGIC: &[u8; 4] = b"NPST";
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2; // 2: ML-DSA-87 + SLH-DSA keys and signatures
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PstError {

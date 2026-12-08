@@ -1,7 +1,7 @@
 //! Contracts: addresses with spending conditions beyond one key. A shared address (m of n
 //! keys), savings that open only after a date or a delay, and a hash-time-locked contract for
-//! swaps. Every key in them is a hybrid Ed25519 + ML-DSA-44 key, like a plain address, so a
-//! quantum computer that breaks elliptic curves alone opens none of them; the address commits
+//! swaps. Every key in them is a hybrid ML-DSA-87 + SLH-DSA key, like a plain address, so a
+//! break of one signature family alone (lattices or hash signatures) opens none of them; the address commits
 //! to a tree of its spending ways and a payment reveals only the way it uses.
 //!
 //! The list lives in `contracts.<network>.txt` next to the wallet, one per line:

@@ -16,9 +16,10 @@ computation, called **proof of work**. Rewriting history would mean redoing all 
 
 The design follows Bitcoin where Bitcoin has proved itself, and changes it in a few places:
 
-1. **Every payment is signed twice**, with a classical method (Ed25519) and a quantum-safe one
-   (ML-DSA-44). The network accepts a payment only if both signatures are correct, so breaking
-   one method is not enough to steal coins.
+1. **Every payment is signed twice**, with two quantum-safe methods built on unrelated
+   mathematics (ML-DSA-87 on lattices, SLH-DSA on hash functions). The network accepts a
+   payment only if both signatures are correct, so breaking one method is not enough to steal
+   coins.
 2. **There is no scripting language.** Shared wallets, time locks and swaps are built from a
    few fixed parts.
 3. **All traffic between nodes is encrypted**, with a classical and a quantum-safe key
@@ -93,33 +94,40 @@ Other properties:
 
 Every input of every payment carries **two signatures over the same data**:
 
-| | Ed25519 | ML-DSA-44 |
+| | ML-DSA-87 | SLH-DSA-SHA2-256s |
 |---|---|---|
-| Kind | elliptic curve, in use for over a decade | lattice-based, NIST standard FIPS 204 (2024) |
-| Protects against | a flaw in the newer method | a quantum computer |
-| Public key / signature | 32 / 64 bytes | 1,312 / 2,420 bytes |
+| Kind | lattice-based, NIST standard FIPS 204 (2024) | hash-based, NIST standard FIPS 205 (2024) |
+| Rests on | hard problems on module lattices | only the hash function SHA-2 |
+| Against a quantum computer | safe | safe |
+| Public key / signature | 2,592 / 4,627 bytes | 64 / 29,792 bytes |
 
-A node checks the Ed25519 signature first and the ML-DSA-44 signature second. **If either one
-is wrong, the payment is refused.** This rule is part of consensus: every node enforces it on
+A node checks the ML-DSA-87 signature first (it is the faster check) and the SLH-DSA signature
+second. **If either one is wrong, the payment is refused.** This rule is part of consensus: every node enforces it on
 every input, there is no way to send a payment with only one signature, and a nonblock that
 contains one is invalid.
 
-Why both and not just the new one: the quantum-safe methods are young. If a weakness is found
-in ML-DSA, Ed25519 still protects every coin. If a quantum computer breaks Ed25519, ML-DSA still
-protects every coin. An attacker has to break both at the same time.
+Why two: the quantum-safe methods are young, and a new kind of attack on one family of
+mathematics is always possible. The two methods share nothing: an attack on lattices says
+nothing about hash functions, and the other way round. If a weakness is found in ML-DSA,
+SLH-DSA still protects every coin, and if one is found in SLH-DSA, ML-DSA still does. An
+attacker has to break both at the same time.
+
+Classical signatures such as Ed25519 or Bitcoin's secp256k1 are not used at all: a large
+quantum computer breaks every elliptic curve, whatever its size, with Shor's algorithm.
 
 The lock is a fingerprint of **both** public keys, so an attacker cannot keep one half and swap
 in their own key for the other.
 
-**How strong.** Each method on its own gives about 128 bits of security: the best known attack
-needs about 2¹²⁸ operations, far beyond all computers on Earth. This is the same level as
-Bitcoin's signatures and the TLS that protects banking websites. "128 bits" is the strength,
-not the key length: Ed25519 uses a 256-bit curve. Against a quantum computer, elliptic curves
-fall whatever their size; that is why the second, lattice-based signature is there.
+**How strong.** Both methods are used at NIST's highest security category, 5: breaking either
+is meant to be at least as hard as finding an AES-256 key, about 2²⁵⁶ operations for a classical
+computer and still far out of reach for a quantum one. For comparison, Bitcoin's signatures
+give about 128 bits against a classical computer and none against a large quantum computer.
+"256 bits" is the strength, not the key length.
 
-**The price is size.** A simple payment (one input, two outputs) is about 4 kB instead of about
-250 bytes in Bitcoin, so a full 4 MB nonblock holds about 1,000 simple payments, about 1.7 per
-second.
+**The price is size and speed.** A simple payment (one input, two outputs) is about 37 KB
+instead of about 250 bytes in Bitcoin, so a full 8 MB nonblock holds about 215 simple payments,
+about one every three seconds. Making an SLH-DSA signature takes a computer a few tenths of a
+second (wallets sign several inputs in parallel); checking one takes about a millisecond.
 
 ## 4. Shared wallets, time locks and swaps (policies)
 
@@ -160,7 +168,7 @@ start faster). None are set before launch.
 
 A nonblock has an 84-byte header (version, the fingerprint of the previous nonblock, the
 fingerprint of its payments, time, difficulty target and a number the miner varies) and at
-most 4 MB of payments.
+most 8 MB of payments (large signatures need the room).
 
 The payments are summarised in a Merkle tree. Bitcoin's tree has a known flaw (CVE-2012-2459)
 that lets two different lists of payments give the same fingerprint; this tree is built
@@ -262,13 +270,13 @@ that file can spend the coins. Write the words on paper and keep them safe.
   mining power, and because Nothings uses the same proof of work as Bitcoin (SHA-256d),
   machines strong enough to overwhelm it already exist and can be rented. Until the network has
   a lot of its own mining power, confirmations are weak evidence.
-- **Unaudited code.** Neither this software nor the ML-DSA and ML-KEM library it uses has had an
-  independent audit.
+- **Unaudited code.** Neither this software nor the ML-DSA, SLH-DSA and ML-KEM libraries it
+  uses has had an independent audit.
 - **The wallet file.** Anyone who can read it can spend the coins.
 - **Who is on the other end** of a connection is not proven (section 8).
 - **Memos are permanent.** What is put in a memo stays public for as long as the chain exists.
 - **Quantum computers.** Every key, in plain addresses and in every branch of a policy, is a
-  double key: breaking elliptic curves alone opens nothing. Unused branches of a policy stay
+  double quantum-safe key: breaking one signature method alone opens nothing. Unused branches of a policy stay
   hidden behind hashes. SHA-256 keeps about 128 bits of security against quantum search
   (Grover's algorithm).
 - **Time locks** are as good as their clock: heights are exact; dates follow the median of 11
@@ -278,7 +286,7 @@ that file can spend the coins. Write the words on paper and keep them safe.
 
 | | Bitcoin | Nothings |
 |---|---|---|
-| Signatures | one: secp256k1 ECDSA or Schnorr | two on every input, Ed25519 **and** ML-DSA-44; both are checked and both must be valid |
+| Signatures | one: secp256k1 ECDSA or Schnorr, broken by a large quantum computer | two quantum-safe ones on every input, ML-DSA-87 **and** SLH-DSA-SHA2-256s; both are checked and both must be valid |
 | Spending rules | Script, a small programming language | fixed parts: keys, *m* of *n*, hash lock, time locks, in a tree of hidden branches |
 | Supply | 21 million, halving every 210,000 blocks | 21,443,252, halving every 200,000 nonblocks |
 | First difficulty | 1 | about 35 |

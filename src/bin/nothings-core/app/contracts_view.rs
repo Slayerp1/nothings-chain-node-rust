@@ -479,9 +479,9 @@ impl App {
                 kit::pad(ui, |ui| {
                     ui.label(mono(format!("{}…{}", &key[..32], &key[key.len() - 12..]), 11.5)).on_hover_text(format!("{} {}", key.len(), if ru { "символов" } else { "characters" }));
                     ui.label(RichText::new(if ru {
-                    "Отправьте его партнёрам, чтобы они включили вас в общий адрес или обмен. Это открытый ключ: потратить им ничего нельзя. В нём две половины — Ed25519 и постквантовая ML-DSA-44; подпись нужна от обеих, поэтому взлом эллиптической кривой, в том числе квантовым компьютером, сам по себе ничего не открывает."
+                    "Отправьте его партнёрам, чтобы они включили вас в общий адрес или обмен. Это открытый ключ: потратить им ничего нельзя. В нём две половины, обе устойчивы к квантовому компьютеру: ML-DSA-87 (решётки) и SLH-DSA (только хеш-функция). Подпись нужна от обеих, поэтому взлом одной из них сам по себе ничего не открывает."
                 } else {
-                    "Send it to partners so they can put you in a shared address or a swap. It is a public key: nothing can be spent with it. It has two halves, Ed25519 and post-quantum ML-DSA-44, and both must sign, so breaking the elliptic curve, quantum computer or not, opens nothing on its own."
+                    "Send it to partners so they can put you in a shared address or a swap. It is a public key: nothing can be spent with it. It has two halves, both safe against quantum computers: ML-DSA-87 (lattices) and SLH-DSA (nothing but a hash function). Both must sign, so breaking one of them opens nothing on its own."
                 })
                 .color(p.muted)
                 .size(11.5));
@@ -700,14 +700,14 @@ impl App {
                 kit::pad(ui, |ui| {
                     let lines: [&str; 4] = if ru {
                         [
-                            "Каждый ключ гибридный: Ed25519 и ML-DSA-44 (стандарт NIST FIPS 204). Подпись верна, только если верны обе половины.",
+                            "Каждый ключ гибридный: ML-DSA-87 и SLH-DSA (стандарты NIST FIPS 204 и 205). Подпись верна, только если верны обе половины.",
                             "Адрес контракта — хеш дерева его способов траты. Платёж раскрывает только тот способ, которым пользуется; остальные ключи и условия не видны никому.",
                             "Подпись покрывает суммы и адреса всех тратимых монет, поэтому подписанта нельзя обмануть ложной комиссией.",
                             "Сроки и замки проверяет каждый узел сети, а не кошелёк: раньше времени монеты не сдвинутся.",
                         ]
                     } else {
                         [
-                            "Every key is hybrid: Ed25519 and ML-DSA-44 (NIST FIPS 204). A signature counts only if both halves verify.",
+                            "Every key is hybrid: ML-DSA-87 and SLH-DSA (NIST FIPS 204 and 205). A signature counts only if both halves verify.",
                             "A contract address is the hash of a tree of its spending ways. A payment reveals only the way it uses; the other keys and conditions stay unseen.",
                             "A signature covers the amounts and addresses of every coin spent, so no signer can be tricked about the fee.",
                             "Every node of the network enforces the time locks, not the wallet: the coins cannot move early.",

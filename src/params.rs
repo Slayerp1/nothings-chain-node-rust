@@ -94,7 +94,7 @@ impl Params {
             halving_interval: 200_000,
             initial_reward: 5_360_813_009, // 53.60813009 coins
             coinbase_maturity: 100,
-            max_nonblock_bytes: 4_000_000,
+            max_nonblock_bytes: 8_000_000,
             max_future_secs: 7200,
             median_time_window: 11,
             max_timewarp_secs: 600,

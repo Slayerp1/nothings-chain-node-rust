@@ -13,10 +13,10 @@ build = "build.rs"
 
 [dependencies]
 bip39 = "2"
-ed25519-dalek = "3.0.0"
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11", "wayland"], optional = true }
 getrandom = "0.4.3"
-libcrux-ml-dsa = { version = "=0.0.12", features = ["mldsa44"] }
+fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-sha2-256s"] }
+libcrux-ml-dsa = { version = "=0.0.12", features = ["mldsa87"] }
 libcrux-ml-kem = "=0.0.12"
 num-bigint = "0.5.1"
 nothings_gpu = { path = "crates/gpu" }

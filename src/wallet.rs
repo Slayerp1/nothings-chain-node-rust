@@ -152,6 +152,28 @@ impl Wallet {
         dust_limit: u64,
         memo: &[u8],
     ) -> Result<(Transaction, u64), WalletError> {
+        let mut pst = self.plan_send(params, utxos, reserved, next_height, to, amount, fee_per_kb, dust_limit, memo)?;
+        let fee = pst.fee();
+        self.sign_pst(&mut pst, params);
+        Ok((pst.tx, fee))
+    }
+
+    /// The same payment as `build_send`, laid out but not signed: its fee is already final
+    /// (it is computed for the signed size). Signing is the slow part (SLH-DSA), so a window
+    /// can show and re-price this as often as it likes and sign only once, on confirmation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_send(
+        &self,
+        params: &Params,
+        utxos: &[(OutPoint, UtxoEntry)],
+        reserved: &HashSet<OutPoint>,
+        next_height: u64,
+        to: Hash256,
+        amount: u64,
+        fee_per_kb: u64,
+        dust_limit: u64,
+        memo: &[u8],
+    ) -> Result<Pst, WalletError> {
         let keys: Vec<Keypair> = (0..self.count).map(|i| self.keypair(i)).collect();
         let by_lock: HashMap<Hash256, usize> = keys.iter().enumerate().map(|(i, k)| (k.lock(), i)).collect();
         let coins: Vec<Coin> = utxos
@@ -160,17 +182,42 @@ impl Wallet {
             .map(|(op, e)| Coin { op: *op, value: e.out.value, unlock: TxIn::key(*op, keys[by_lock[&e.out.lock]].public()).unlock })
             .collect();
         let payment = Payment { to, amount, fee_per_kb, dust_limit, memo, change: keys[0].lock() };
-        let mut pst = plan(coins, &payment)?;
-        let fee = pst.fee();
-        self.sign_pst(&mut pst, params);
-        Ok((pst.tx, fee))
+        plan(coins, &payment)
     }
 
     /// Add this wallet's signatures (any address in use) to every input it can sign.
     /// Returns how many signatures were added.
     pub fn sign_pst(&self, pst: &mut Pst, params: &Params) -> usize {
         let keys: Vec<Keypair> = (0..self.count).map(|i| self.keypair(i)).collect();
+        let publics: Vec<Vec<u8>> = keys.iter().map(Keypair::public).collect();
+        // Plain inputs first, on every core: an SLH-DSA signature takes a good part of a
+        // second, and a payment may spend dozens of coins. Their sighashes do not depend on
+        // each other's signatures, so the order does not matter.
+        let jobs: Vec<(usize, &Keypair)> = pst
+            .tx
+            .inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, input)| match &input.unlock {
+                Unlock::Key { pubkey, signature } if signature.is_empty() => publics.iter().position(|p| p == pubkey).map(|k| (idx, &keys[k])),
+                _ => None,
+            })
+            .collect();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len()).max(1);
+        let (tx, amounts, jobs) = (&pst.tx, &pst.amounts, &jobs);
+        let signed: Vec<(usize, Vec<u8>)> = std::thread::scope(|s| {
+            let workers: Vec<_> =
+                (0..threads).map(|t| s.spawn(move || jobs.iter().skip(t).step_by(threads).map(|(idx, k)| (*idx, k.sign(&tx.sighash(*idx, params.chain_id, amounts)))).collect::<Vec<_>>())).collect();
+            workers.into_iter().flat_map(|w| w.join().expect("signing thread")).collect()
+        });
         let mut added = 0;
+        for (idx, sig) in signed {
+            if let Unlock::Key { signature, .. } = &mut pst.tx.inputs[idx].unlock {
+                *signature = sig;
+                added += 1;
+            }
+        }
+        // Policy inputs (shared addresses, savings, swaps): one by one.
         for idx in 0..pst.tx.inputs.len() {
             for k in &keys {
                 let before = pst.missing();

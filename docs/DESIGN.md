@@ -19,9 +19,9 @@ is a known weakness, we deviate on purpose and say so below.
 | Subsidy | 53.60813009 coins, halves every 200 000 nonblocks |
 | Retarget | every 2016 nonblocks, clamp 4x, integer math |
 | Coinbase maturity | 100 nonblocks |
-| Max nonblock size | 4 MB (room for on-chain messages) |
+| Max nonblock size | 8 MB (room for large post-quantum signatures and on-chain messages) |
 | Transaction memo | up to 64 KiB of raw bytes (text or a small image), signed, consensus cap; relay policy default 32 KiB |
-| Max transaction | 200 000 bytes |
+| Max transaction | 1 000 000 bytes |
 | Addresses | Base58Check, 4-byte version, always `Noth...` (54 chars); regtest `Nreg...` |
 | Network magic | 4 bytes, distinct from Bitcoin (chosen at genesis) |
 
@@ -39,7 +39,7 @@ Identical in spirit and format:
 Deliberate deviations (fixes, not accidents):
 | Bitcoin | Nothings | Why |
 |---|---|---|
-| secp256k1 ECDSA/Schnorr, one signature | two signatures on every input: Ed25519 (`verify_strict`) and ML-DSA-44; both are verified and both must be valid (section 3a) | a quantum computer breaks Ed25519 but not ML-DSA; a flaw in the young ML-DSA leaves Ed25519 standing |
+| secp256k1 ECDSA/Schnorr, one signature | two quantum-safe signatures on every input: ML-DSA-87 and SLH-DSA-SHA2-256s; both are verified and both must be valid (section 3a) | a quantum computer breaks every elliptic curve; a flaw in one young post-quantum family leaves the other standing |
 | HASH160 addresses | lock = domain-separated SHA-256 of both public keys | no RIPEMD dependency, 256-bit commitment, neither key can be swapped |
 | Script language | fixed templates in a policy tree (section 3b), no script | removes the largest consensus attack surface, keeps multisig, HTLC and time locks |
 | Merkle duplicate-last-node | odd node promoted, domain-separated | closes CVE-2012-2459 mutation |
@@ -58,44 +58,47 @@ Deliberate deviations (fixes, not accidents):
 - Reader rejects non-minimal varints, trailing bytes and counts that cannot fit
   the remaining bytes. JSON exists only in RPC/REST, never in consensus or storage.
 
-## 3a. Signatures: hybrid Ed25519 + ML-DSA-44 (consensus version 2)
+## 3a. Signatures: hybrid ML-DSA-87 + SLH-DSA-SHA2-256s (consensus version 3)
 
-- **Both must verify.** An input carries an Ed25519 key and signature and an ML-DSA-44 key and
-  signature over the same hash. Ed25519 protects against a flaw in the newer lattice scheme,
-  ML-DSA against a quantum computer; breaking one is not enough to spend.
-- **The lock commits to both keys** (`sha256("nothings/lock/v2" || ed25519_pk || mldsa_pk)`), so a
-  quantum attacker cannot swap the Ed25519 half for their own and keep the lock. Addresses,
-  UTXO entries and undo data keep their 32-byte lock format.
-- **Canonical form.** Key 1 344 bytes, signature 2 484 bytes, exact lengths enforced at decode and in
-  `check()` before any cryptography; a coinbase has its own single form (32-byte height field, no
-  signature). Lock is compared before signatures. Transaction version 2, sighash domain v2, ML-DSA
-  context `nothings/tx/v2` (transaction version 3 and sighash v3 since section 3b; the key format is unchanged); signing is deterministic (zero randomness), so a txid is stable.
-- **Cost, measured by tests:** a 1-input 2-output transaction is 3 961 bytes (it was about 250). At
-  the floor of 10 units per kB that is 40 units (0.0000004 coin) and a 4 MB nonblock
-  holds about 1 000 such transactions. `MAX_TX_BYTES` is 200 000 (about 50 inputs, 35 with a full
-  memo). The dust limit scales with input size automatically. If fees should be lower, the
-  per-byte floor is the lever.
+- **Both must verify.** An input carries an ML-DSA-87 key and signature (FIPS 204, lattices) and
+  an SLH-DSA-SHA2-256s key and signature (FIPS 205, hash-based) over the same hash. Both resist
+  quantum computers and they rest on unrelated assumptions, so a break of one family (a new
+  lattice attack, or a flaw in one implementation) is not enough to spend. Both are at NIST
+  security category 5. There is no classical (elliptic-curve) half any more: it protected only
+  against a flaw in ML-DSA, which SLH-DSA now covers while also resisting quantum computers.
+  (Version 2, Ed25519 + ML-DSA-44, was never launched.)
+- **The lock commits to both keys** (`sha256("nothings/lock/v3" || mldsa_pk || slh_pk)`), so an
+  attacker cannot swap either half for their own and keep the lock. Addresses, UTXO entries and
+  undo data keep their 32-byte lock format.
+- **Canonical form.** Key 2 656 bytes (2 592 + 64), signature 34 419 bytes (4 627 + 29 792), exact
+  lengths enforced at decode and in `check()` before any cryptography; a coinbase has its own
+  single form (32-byte height field, no signature). Lock is compared before signatures; the
+  verifier checks the cheaper ML-DSA half first. Context string `nothings/tx/v3` for both schemes.
+  Both sign deterministically (ML-DSA with zero randomness, SLH-DSA in its deterministic variant),
+  so a txid is stable under re-signing. Key seeds come from the wallet's 32-byte secret through
+  domain-separated SHA-256 (`nothings/key-seed/ml-dsa-87/v3`, and three for SLH-DSA's SK.seed,
+  SK.prf and PK.seed).
+- **Cost:** a 1-input 2-output transaction is about 37.2 KB (it was about 250 bytes in Bitcoin's
+  format). At the floor of 10 units per kB that is about 372 units (0.0000037 coin). To keep room
+  for this, `max_nonblock_bytes` is 8 MB (about 215 such transactions, one every ~3 s at 10-minute
+  nonblocks) and `MAX_TX_BYTES` is 1 000 000 (about 27 inputs, or a 15-of-15 shared address). The
+  dust limit scales with input size automatically.
+- **Speed** (release, Intel Core i5-14600KF): keys from a seed about 19 ms; signing about 0.38 s
+  (SLH-DSA dominates), so `Wallet::sign_pst` signs plain inputs on every core; verifying about
+  0.6 ms per input, a full nonblock of about 215 inputs about 0.13 s serial, less with the parallel
+  verifier.
 - **Verified:** known-answer vector pinned (bytes agree between the runtime-selected and portable
-  backends, and verification passes on NEON); every flipped byte of a signature, including the
-  hint tail, is rejected; Ed25519-only and ML-DSA-only forgeries are rejected; a swapped ML-DSA key
-  with a valid signature pair is refused by the lock; a nonblock of 40 inputs passes the parallel
-  verification and one bad signature among them is found.
-- **Independent check:** `tests/mldsa_crosscheck.rs` derives the same keys with RustCrypto's `ml-dsa`
-  (a separate implementation of FIPS 204) and requires byte-identical public keys and deterministic
-  signatures for 12 seeds, plus verification of each other's signatures and rejection of a wrong
-  message or context. They agree. The pinned vector in `keys.rs` is still self-generated, not a NIST vector.
-- **Speed:** 150 µs per input to verify (release, aarch64): a 50-input maximum-size transaction takes
-  7.5 ms, a nonblock of about 1 000 inputs 0.15 s serial (less in parallel). The body digest is not
-  cached across inputs; at this cost that does not matter.
-- **Platforms:** all three backends are tested: aarch64 (NEON, natively), the portable path, and
-  AVX2 on a real x86_64 machine (Intel Core i5-14600KF: `known_answer_and_every_backend_agrees`
-  prints "AVX2 backend exercised"). CI runs the same tests on x86_64 Linux and Windows.
-- **Limits:** the library (libcrux-ml-dsa 0.0.12) is not independently audited. Throughput: about
-  1 000 simple transactions per nonblock (about 1.7 tx/s); fees at the floor are 10 units per kB,
-  about 0.0000004 coin per transaction. The floor is relay policy (`min_fee_per_kb`, 1 unit = 10^-8
-  coin) and can be lowered further without a fork. Clients
-  (apps, wallets) must speak the new format; SLIP-0010 Ed25519 keys (section 8) no longer suffice.
-  Data directories from before this change fail with `WrongGenesis`.
+  ML-DSA backends); every flipped byte in a spread across both signatures, including the ML-DSA
+  hint tail and the SLH-DSA ends, is rejected; ML-DSA-only and SLH-DSA-only forgeries are
+  rejected; a swapped SLH-DSA key with a valid signature pair is refused by the lock.
+- **Independent check:** `tests/mldsa_crosscheck.rs` derives the same ML-DSA-87 keys with
+  RustCrypto's `ml-dsa` (a separate implementation of FIPS 204) and requires byte-identical public
+  keys and deterministic signatures for 12 seeds, plus verification of each other's signatures.
+  SLH-DSA (`fips205` 0.5.0) is checked against NIST's ACVP vectors by its own test suite; there is
+  no second SLH-DSA implementation in this repository yet.
+- **Limits:** neither library (libcrux-ml-dsa 0.0.12, fips205 0.5.0) is independently audited.
+  Clients (apps, wallets) must speak the new format. Data directories from before this change
+  fail with `WrongGenesis` (the genesis changed with the format).
 
 ## 3b. Spending policies, sighash v3 (transaction version 3)
 
@@ -243,7 +246,7 @@ Deliberate deviations (fixes, not accidents):
   nonblock then validates from memory (tested: 12 old inputs, 1 read).
 - **Parallel signature verification.** Signatures are queued during validation
   and checked together, spread over up to 16 threads once there are 32 or more
-  (strict Ed25519 each, verdict identical to a serial pass; a bad signature is
+  (both halves of each, verdict identical to a serial pass; a bad signature is
   reported after the structural checks). Tested with 50 signatures and one
   forged in the middle.
 - **Writers and group commit.** Consensus state changes are inherently serial
@@ -450,7 +453,7 @@ Policy, not consensus: all of it can change without a fork.
   checked chain of headers that reaches the floor leads through it
   (`Chain::approve`). Without it, anyone could fork from an early height at the
   old easy difficulty (about one GPU-minute per nonblock) and fill every node's
-  disk with 4 MB nonblocks. A weak branch is not proof of cheating: it costs a
+  disk with 8 MB nonblocks. A weak branch is not proof of cheating: it costs a
   pushing peer only the unsolicited-data penalty. A reindex replays without the
   floor (that data was accepted once). Tested: weak headers fetch nothing, a pushed
   weak body is not stored, a 150-deep but heavier branch still wins through its
@@ -591,7 +594,7 @@ Policy, not consensus: all of it can change without a fork.
   node (`fatal_error()`); the stale-tip and slow-peer detection of a mature node
   (replacing a peer that stops sending data mid-sync) is request expiry plus the
   idle timeout; the serve budget can slow an honest peer that syncs fat nonblocks
-  faster than 8 MiB/s (a full window of 4 MB nonblocks can take longer than the
+  faster than 8 MiB/s (a full window of 8 MB nonblocks can take longer than the
   request timeout: raise `request_timeout` or `serve_budget` for such a network).
 
 ## 8. RPC / API / wallet / miner
@@ -622,14 +625,15 @@ Policy, not consensus: all of it can change without a fork.
   once (from the phrase) to put it in shared addresses, signs a contract payment with
   `Wallet::sign_pst`, and refuses to open a partially signed transaction whose stated amounts the
   chain contradicts. `nothings wallet key` prints the same key.
-- Address format: Base58Check, `Noth...`. HD keys from BIP-39 words must now derive an Ed25519 key and an ML-DSA-44 seed (see section 3a); SLIP-0010 Ed25519 alone no longer spends.
+- Address format: Base58Check, `Noth...`. HD keys from BIP-39 words derive an ML-DSA-87 seed and the three SLH-DSA seeds (see section 3a); SLIP-0010 Ed25519 keys do not spend.
 - Miner (`src/miner.rs`): template from the mempool, coinbase worth subsidy plus fees with an
   extranonce in its memo, `dry_run` before spending work, midstate SHA-256d search (about 16 MH/s
   per core on an Apple M-series), built-in CPU and GPU miners. A `getnonblocktemplate`-style RPC for pools is planned, not implemented.
 
 ## 9. Decisions (owner, 2026-12-01)
 
-1. Nonblock size 4 MB so nonblocks can carry messages (`memo`, up to 64 KiB each).
+1. Nonblock size 4 MB so nonblocks can carry messages (`memo`, up to 64 KiB each); raised to 8 MB
+   with the move to ML-DSA-87 + SLH-DSA signatures (2026-12-08).
 2. Own address format: Base58Check with network version bytes giving a fixed `Noth` prefix.
 3. Genesis output is unspendable by rule (never enters the UTXO set).
 4. Fees are policy, not consensus: the node estimates the fee rate itself from

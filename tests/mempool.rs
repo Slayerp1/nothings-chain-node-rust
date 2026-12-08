@@ -144,7 +144,7 @@ fn small_images_fit_and_policy_is_stricter_than_consensus() {
     let (op, val) = coinbase_op(&b[0]);
     let avatar = spend(&c, op, val, &key(1), &key(2), 30_000, image(20_000));
     let acc = m.accept(&c, avatar.clone(), NOW).unwrap();
-    assert!(acc.size > 23_000 && acc.size < 25_000, "{}", acc.size);
+    assert!(acc.size > 57_000 && acc.size < 58_000, "{}", acc.size);
 
     // 40 KB: valid for consensus, but not relayed by default.
     let (op2, val2) = coinbase_op(&b[1]);
@@ -600,9 +600,9 @@ fn replacement_must_beat_the_rate_and_pay_for_what_it_displaces() {
     // Absolute rule: a small transaction with a better RATE but less total fee than
     // the big one it would displace is refused.
     let mut m = pool(&c);
-    let bulky = spend(&c, op, val, &key(1), &key(2), 2_000, vec![7u8; 1_000]); // ~1.2 KB, rate ~1.7
+    let bulky = spend(&c, op, val, &key(1), &key(2), 2_000, vec![7u8; 20_000]); // ~57 KB
     m.accept(&c, bulky.clone(), NOW).unwrap();
-    let slim = spend(&c, op, val, &key(1), &key(3), 1_800, vec![]); // ~190 B, rate ~2.1, total 400 < 2000
+    let slim = spend(&c, op, val, &key(1), &key(3), 1_800, vec![]); // ~37 KB: better rate, less total fee
     let required = 2_000 * FEE_SCALE + fee_for(size(&slim) as usize, DEFAULT_MIN_FEE_PER_KB);
     assert_eq!(m.accept(&c, slim, NOW), Err(MempoolError::RbfFeeTooLow { required, paid: 1_800 * FEE_SCALE }));
     // Paying the displaced fees plus its own relay cost is enough.

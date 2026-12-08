@@ -29,19 +29,19 @@ image smaller and does not publish location data forever.
 
 ## Cost, and what really limits spam
 
-Fees are paid per byte of the whole payment: about 4 kB for the payment itself
-(mostly the two signatures) plus the memo. At the minimum of 10 units per kB, a
-payment with a 20 KB picture costs about 240 units, 0.0000024 coin.
+Fees are paid per byte of the whole payment: about 37 KB for the payment itself
+(mostly the two post-quantum signatures) plus the memo. At the minimum of 10 units per kB, a
+payment with a 20 KB picture costs about 570 units, 0.0000057 coin.
 
-Be clear about how weak that brake is. Filling a whole 4 MB nonblock at the
-floor costs 40 000 units (0.0004 coin) against a subsidy of 53.6 coin per
+Be clear about how weak that brake is. Filling a whole 8 MB nonblock at the
+floor costs 80 000 units (0.0008 coin) against a subsidy of 53.6 coin per
 nonblock, and the fee goes to the miner, so it is income rather than a cost to
-the network. If every nonblock were full, the chain would grow by about 576 MB
-per day, roughly 210 GB per year. Nothing in consensus prevents that.
+the network. If every nonblock were full, the chain would grow by about 1.15 GB
+per day, roughly 420 GB per year. Nothing in consensus prevents that.
 
 What actually limits it:
 
-- **Hard caps (consensus):** 4 MB per nonblock, 64 KiB per memo, 200 000 bytes
+- **Hard caps (consensus):** 8 MB per nonblock, 64 KiB per memo, 1 000 000 bytes
   per transaction.
 - **Backlog-driven fee estimate (policy):** while more is waiting than the next
   nonblocks can carry, the going rate rises above the floor, so sustained

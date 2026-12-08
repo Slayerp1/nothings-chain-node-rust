@@ -11,8 +11,9 @@ pub const MAX_COINBASE_HEIGHT_BYTES: usize = 8;
 /// 32 KiB) and can be tightened or relaxed without a fork; this cap cannot.
 pub const MAX_MEMO_BYTES: usize = 64 * 1024;
 /// Consensus cap on one serialized transaction.
-/// Large enough for about 50 hybrid-signed inputs (3.9 KB each) or 35 with a full memo.
-pub const MAX_TX_BYTES: usize = 200_000;
+/// Large enough for about 27 hybrid-signed inputs (37 KB each), or a 15-of-15 shared
+/// address (15 keys and 15 signatures, about 560 KB) with room to spare.
+pub const MAX_TX_BYTES: usize = 1_000_000;
 const SIGHASH_DOMAIN: &[u8] = b"nothings/sighash/v3";
 /// Smallest encoded input: a coinbase (outpoint, kind, 32-byte height field).
 const TXIN_MIN: usize = 32 + 4 + 1 + COINBASE_KEY_BYTES;
@@ -42,7 +43,7 @@ impl OutPoint {
 pub enum Unlock {
     /// Coinbase only: its height (u64 LE) and zeros.
     Coinbase([u8; COINBASE_KEY_BYTES]),
-    /// A plain address: one hybrid key (Ed25519 then ML-DSA-44, `PUBKEY_BYTES`) and its
+    /// A plain address: one hybrid key (ML-DSA-87 then SLH-DSA-SHA2-256s, `PUBKEY_BYTES`) and its
     /// signature (`SIG_BYTES`; empty until signed).
     Key { pubkey: Vec<u8>, signature: Vec<u8> },
     /// A branch of a spending policy (multisig, hash lock, time locks).
@@ -491,22 +492,22 @@ mod tests {
             t.outputs.push(t.outputs[0]);
             t.encode().len()
         };
-        // 4 + 1 + (36 + 1 kind + 3 + 1344 + 3 + 2484) + 1 + 2*40 + 1 + 4 bytes.
+        // 4 + 1 + (36 + 1 kind + 3 + 2656 + 3 + 34419) + 1 + 2*40 + 1 + 4 bytes.
         assert_eq!(one_in_two_out, 4 + 1 + 36 + 1 + 3 + PUBKEY_BYTES + 3 + SIG_BYTES + 1 + 80 + 1 + 4);
-        assert!(one_in_two_out > 3_900 && one_in_two_out < 4_100, "{one_in_two_out}");
+        assert!(one_in_two_out > 37_000 && one_in_two_out < 37_400, "{one_in_two_out}");
     }
 
     #[test]
-    fn the_size_cap_fits_dozens_of_inputs_and_one_byte_more_does_not() {
+    fn the_size_cap_fits_two_dozen_inputs_and_one_byte_more_does_not() {
         let k = key(1);
         let input = |n: u32| TxIn { prevout: OutPoint { txid: [9; 32], vout: n }, unlock: Unlock::Key { pubkey: k.public(), signature: vec![0; SIG_BYTES] } };
-        let mut tx = Transaction { version: Transaction::VERSION, inputs: (0..50).map(input).collect(), outputs: vec![TxOut { value: 5, lock: k.lock() }], memo: vec![], lock_time: 0 };
-        assert!(tx.encode().len() < MAX_TX_BYTES, "50 inputs fit: {}", tx.encode().len());
+        let mut tx = Transaction { version: Transaction::VERSION, inputs: (0..26).map(input).collect(), outputs: vec![TxOut { value: 5, lock: k.lock() }], memo: vec![], lock_time: 0 };
+        assert!(tx.encode().len() < MAX_TX_BYTES, "26 inputs fit: {}", tx.encode().len());
         assert_eq!(tx.check(), Ok(()));
-        tx.inputs = (0..52).map(input).collect();
+        tx.inputs = (0..27).map(input).collect();
         assert_eq!(tx.check(), Err(TxError::TxTooLarge));
         // Exactly at the cap: find the memo length that lands on it, then one byte more.
-        tx.inputs = (0..40).map(input).collect();
+        tx.inputs = (0..26).map(input).collect();
         let at_cap = (0..MAX_MEMO_BYTES).rev().find(|m| {
             tx.memo = vec![1; *m];
             tx.encode().len() == MAX_TX_BYTES
@@ -586,15 +587,15 @@ mod tests {
     fn each_half_alone_is_not_enough() {
         let tx = spend(&key(1), 1);
         let mut other = spend(&key(2), 1);
-        // Ed25519 half genuine, ML-DSA half zeroed (what a quantum attacker who only broke Ed25519 could not fix).
+        // ML-DSA half genuine, SLH-DSA half zeroed (what an attacker who only broke lattices could not fix).
         let mut t = tx.clone();
-        for b in &mut sig(&mut t, 0)[crate::keys::ED_SIG_BYTES..] {
+        for b in &mut sig(&mut t, 0)[crate::keys::MLDSA_SIG_BYTES..] {
             *b = 0;
         }
         assert!(!t.verify_input(0, 1, &[AMOUNT]));
-        // ML-DSA half genuine, Ed25519 half zeroed (a lattice break the other way round).
+        // SLH-DSA half genuine, ML-DSA half zeroed (a hash-signature break the other way round).
         let mut t = tx.clone();
-        for b in &mut sig(&mut t, 0)[..crate::keys::ED_SIG_BYTES] {
+        for b in &mut sig(&mut t, 0)[..crate::keys::MLDSA_SIG_BYTES] {
             *b = 0;
         }
         assert!(!t.verify_input(0, 1, &[AMOUNT]));

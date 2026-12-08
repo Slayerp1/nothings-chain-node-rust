@@ -183,40 +183,41 @@ fn chain_keeps_going_after_the_last_subsidy() {
 }
 
 #[test]
-fn half_a_signature_or_a_swapped_ml_dsa_key_never_spends() {
+fn half_a_signature_or_a_swapped_slh_dsa_key_never_spends() {
     let (mut c, p, _) = new_chain();
     let b1 = extend(&mut c, &p, p.coinbase_maturity).remove(0);
     let h = c.height() + 1;
     let t = T0 + h * 600;
     let fee = p.initial_reward - 1_000;
-    let ed = nothings_chain::keys::ED_SIG_BYTES;
+    let ml = nothings_chain::keys::MLDSA_SIG_BYTES;
+    let ml_pk = nothings_chain::keys::MLDSA_PUB_BYTES;
 
-    // Genuine Ed25519 half, ML-DSA half destroyed: rejected.
-    let mut no_pq = spend(&p, &b1, 1_000, &key(2));
-    for b in &mut sig_mut(&mut no_pq, 0)[ed..] {
+    // Genuine ML-DSA half, SLH-DSA half destroyed: rejected.
+    let mut no_slh = spend(&p, &b1, 1_000, &key(2));
+    for b in &mut sig_mut(&mut no_slh, 0)[ml..] {
         *b = 0;
     }
-    let blk = make_nonblock(Some(&c), &p, h, t, vec![no_pq], fee);
+    let blk = make_nonblock(Some(&c), &p, h, t, vec![no_slh], fee);
     assert_eq!(c.accept_nonblock(&blk, NOW), Err(ChainError::BadSignature));
 
-    // Genuine ML-DSA half, Ed25519 half destroyed: rejected.
-    let mut no_ed = spend(&p, &b1, 1_000, &key(2));
-    for b in &mut sig_mut(&mut no_ed, 0)[..ed] {
+    // Genuine SLH-DSA half, ML-DSA half destroyed: rejected.
+    let mut no_ml = spend(&p, &b1, 1_000, &key(2));
+    for b in &mut sig_mut(&mut no_ml, 0)[..ml] {
         *b = 0;
     }
-    let blk = make_nonblock(Some(&c), &p, h, t, vec![no_ed], fee);
+    let blk = make_nonblock(Some(&c), &p, h, t, vec![no_ml], fee);
     assert_eq!(c.accept_nonblock(&blk, NOW), Err(ChainError::BadSignature));
 
-    // The owner's Ed25519 key with someone else's ML-DSA key, and a signature that is
+    // The owner's ML-DSA key with someone else's SLH-DSA key, and a signature that is
     // cryptographically valid for exactly that pair: the lock (which commits to both) refuses it.
     let mut swapped = spend(&p, &b1, 1_000, &key(2));
     let mut pk = key(1).public();
-    pk[32..].copy_from_slice(&key(9).public()[32..]);
+    pk[ml_pk..].copy_from_slice(&key(9).public()[ml_pk..]);
     set_pubkey(&mut swapped, 0, pk);
     let amounts = [b1.txs[0].outputs[0].value];
     let hash = swapped.sighash(0, p.chain_id, &amounts);
-    let mut sig = key(1).sign(&hash)[..ed].to_vec();
-    sig.extend_from_slice(&key(9).sign(&hash)[ed..]);
+    let mut sig = key(1).sign(&hash)[..ml].to_vec();
+    sig.extend_from_slice(&key(9).sign(&hash)[ml..]);
     *sig_mut(&mut swapped, 0) = sig;
     assert!(swapped.verify_input(0, p.chain_id, &amounts), "the forgery is a valid signature pair");
     let blk = make_nonblock(Some(&c), &p, h, t, vec![swapped], fee);
@@ -226,32 +227,32 @@ fn half_a_signature_or_a_swapped_ml_dsa_key_never_spends() {
 
 #[test]
 fn a_nonblock_with_forty_inputs_goes_through_parallel_verification() {
+    // Forty signatures (over the parallel threshold of 32) in two transactions of twenty
+    // inputs each: one transaction cannot hold forty 37 KB inputs.
     let (mut c, p, _) = new_chain();
     let blocks = extend(&mut c, &p, 40 + p.coinbase_maturity);
     let k = key(1);
-    let mut total = 0u64;
-    let inputs: Vec<TxIn> = blocks[..40]
-        .iter()
-        .map(|b| {
-            total += b.txs[0].outputs[0].value;
-            TxIn::key(OutPoint { txid: b.txs[0].txid(), vout: 0 }, k.public())
-        })
-        .collect();
-    let mut tx = Transaction { version: Transaction::VERSION, inputs, outputs: vec![TxOut { value: total, lock: lock(&key(2)) }], memo: vec![], lock_time: 0 };
-    let amounts: Vec<u64> = blocks[..40].iter().map(|b| b.txs[0].outputs[0].value).collect();
-    for i in 0..40 {
-        tx.sign_input(i, &k, p.chain_id, &amounts);
-    }
-    assert!(tx.encode().len() > 150_000 && tx.check().is_ok());
+    let make = |coins: &[Nonblock]| {
+        let total: u64 = coins.iter().map(|b| b.txs[0].outputs[0].value).sum();
+        let inputs: Vec<TxIn> = coins.iter().map(|b| TxIn::key(OutPoint { txid: b.txs[0].txid(), vout: 0 }, k.public())).collect();
+        let mut tx = Transaction { version: Transaction::VERSION, inputs, outputs: vec![TxOut { value: total, lock: lock(&key(2)) }], memo: vec![], lock_time: 0 };
+        let amounts: Vec<u64> = coins.iter().map(|b| b.txs[0].outputs[0].value).collect();
+        for i in 0..coins.len() {
+            tx.sign_input(i, &k, p.chain_id, &amounts);
+        }
+        assert!(tx.encode().len() > 700_000 && tx.check().is_ok());
+        tx
+    };
+    let (tx1, tx2) = (make(&blocks[..20]), make(&blocks[20..40]));
     let h = c.height() + 1;
     let t = T0 + h * 600;
     // One bad signature among forty is found.
-    let mut bad = tx.clone();
-    sig_mut(&mut bad, 27)[100] ^= 1;
-    let blk = make_nonblock(Some(&c), &p, h, t, vec![bad], 0);
+    let mut bad = tx2.clone();
+    sig_mut(&mut bad, 7)[100] ^= 1;
+    let blk = make_nonblock(Some(&c), &p, h, t, vec![tx1.clone(), bad], 0);
     assert_eq!(c.accept_nonblock(&blk, NOW), Err(ChainError::BadSignature));
     // All forty good: accepted.
-    let blk = make_nonblock(Some(&c), &p, h, t, vec![tx], 0);
+    let blk = make_nonblock(Some(&c), &p, h, t, vec![tx1, tx2], 0);
     c.accept_nonblock(&blk, NOW).unwrap();
     assert_eq!(c.height(), h);
 }
@@ -260,16 +261,16 @@ fn a_nonblock_with_forty_inputs_goes_through_parallel_verification() {
 #[ignore = "timing: cargo test --release --test consensus verification_cost -- --ignored --nocapture"]
 fn verification_cost_of_a_maximum_size_transaction() {
     let k = key(1);
-    let inputs: Vec<TxIn> = (0..50).map(|n| TxIn::key(OutPoint { txid: [9; 32], vout: n }, k.public())).collect();
+    let inputs: Vec<TxIn> = (0..26).map(|n| TxIn::key(OutPoint { txid: [9; 32], vout: n }, k.public())).collect();
     let mut tx = Transaction { version: Transaction::VERSION, inputs, outputs: vec![TxOut { value: 5, lock: lock(&key(2)) }], memo: vec![], lock_time: 0 };
-    let amounts = vec![10u64; 50];
-    for i in 0..50 {
+    let amounts = vec![10u64; 26];
+    for i in 0..26 {
         tx.sign_input(i, &k, 1, &amounts);
     }
     let t = std::time::Instant::now();
-    for i in 0..50 {
+    for i in 0..26 {
         assert!(tx.verify_input(i, 1, &amounts));
     }
     let one = t.elapsed();
-    println!("VERIFY 50 inputs ({} bytes): {:?} total, {:?} per input; a 4 MB nonblock of ~1000 inputs ~ {:?} serial", tx.encode().len(), one, one / 50, one * 20);
+    println!("VERIFY 26 inputs ({} bytes): {:?} total, {:?} per input; an 8 MB nonblock of ~215 inputs ~ {:?} serial", tx.encode().len(), one, one / 26, one * 215 / 26);
 }

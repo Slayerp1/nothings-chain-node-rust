@@ -41,7 +41,7 @@ use thiserror::Error;
 /// Bytes of a nonblock kept free for its header and coinbase.
 const TEMPLATE_RESERVE: usize = 2_000;
 const FILE_MAGIC: &[u8; 4] = b"NTHM";
-const FILE_VERSION: u32 = 2; // 2: hybrid-signature transaction format
+const FILE_VERSION: u32 = 3; // 3: ML-DSA-87 + SLH-DSA transaction format
 /// Rough size of an input (outpoint, key, signature) and an output, for the dust rule.
 const INPUT_BYTES: u64 = (32 + 4 + 3 + crate::keys::PUBKEY_BYTES + 3 + crate::keys::SIG_BYTES) as u64;
 const OUTPUT_BYTES: u64 = 8 + 32;

@@ -520,8 +520,9 @@ pub fn set_aside_chain(dir: &Path, regtest: bool) -> Result<(), String> {
     std::fs::rename(&from, &to).map_err(|e| format!("cannot rename {} to {}: {e}", from.display(), to.display()))
 }
 
+/// A payment laid out and priced, not yet signed (signing takes a good part of a second).
 pub struct Quote {
-    pub tx: Transaction,
+    pub pst: nothings_chain::pst::Pst,
     pub fee: u64,
 }
 
@@ -537,13 +538,7 @@ impl Core {
         let lock = address::decode(&net.params, &address).map_err(|e| format!("bad address file: {e}"))?;
         let data = dir.join(net.name);
         private_dir(&data).map_err(|e| format!("cannot create {}: {e}", data.display()))?;
-        let genesis = if regtest {
-            let mut g = genesis::build(&net.params, 1_700_000_000, b"regtest", 0);
-            assert!(g.mine());
-            g
-        } else {
-            genesis::mainnet()
-        };
+        let genesis = if regtest { genesis::regtest(&net.params) } else { genesis::mainnet() };
         let chain = PersistentChain::open(net.params.clone(), &data, &genesis, now()).map_err(|e| format!("cannot open the chain database in {}: {e}", data.display()))?;
         let pool = Mempool::new(MempoolConfig::for_params(&net.params));
         let (listen, listen_error) = if cfg.incoming {
@@ -669,7 +664,8 @@ impl Core {
         Ok((found.len(), count))
     }
 
-    /// Build and sign a payment at the network's current fee rate (nothing is sent yet).
+    /// Lay out and price a payment at the network's current fee rate (nothing is signed or
+    /// sent yet; `send_quote` does both).
     pub fn prepare_send(&self, to: &str, amount: &str, memo: &str) -> Result<Quote, CoreError> {
         let to = address::decode(&self.net.params, to.trim()).map_err(CoreError::Address)?;
         let amount = parse_amount(amount).ok_or(CoreError::Amount)?;
@@ -678,8 +674,15 @@ impl Core {
         let (utxos, height) = (my_utxos(&self.node, &locks), self.node.with_chain(|pc| pc.chain().height()));
         let (rate, dust) = (self.node.with_mempool(|m| m.estimate_fee_rate(1)), MempoolConfig::for_params(&self.net.params).dust_limit);
         let reserved = reserved(&self.node, &utxos);
-        let (tx, fee) = wallet.build_send(&self.net.params, &utxos, &reserved, height + 1, to, amount, rate, dust, memo.as_bytes()).map_err(CoreError::Wallet)?;
-        Ok(Quote { tx, fee })
+        let pst = wallet.plan_send(&self.net.params, &utxos, &reserved, height + 1, to, amount, rate, dust, memo.as_bytes()).map_err(CoreError::Wallet)?;
+        Ok(Quote { fee: pst.fee(), pst })
+    }
+
+    /// Sign a reviewed payment (every input on its own core) and send it.
+    pub fn send_quote(&self, mut q: Quote) -> Result<String, CoreError> {
+        let wallet = load_wallet(&self.dir).map_err(CoreError::Io)?;
+        wallet.sign_pst(&mut q.pst, &self.net.params);
+        self.submit(q.pst.tx)
     }
 
     pub fn submit(&self, tx: Transaction) -> Result<String, CoreError> {

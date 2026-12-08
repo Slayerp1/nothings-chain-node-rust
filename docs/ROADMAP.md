@@ -33,9 +33,12 @@ Done:
   `FUZZ_ITERS=1500000 cargo test --release --test fuzz` (passed 2026-12-04 on Windows).
 - `cargo audit` (2026-12-08): no known vulnerabilities; one "unmaintained" warning for the
   indirect dependency `proc-macro-error2`.
-- The ML-DSA code is tested on all three of its code paths: portable, ARM (NEON) and x86 with
-  AVX2 (Intel Core i5-14600KF), and checked byte for byte against a second, independent
-  implementation (`tests/mldsa_crosscheck.rs`).
+- Signatures are ML-DSA-87 + SLH-DSA-SHA2-256s, both quantum-safe (since 2026-12-08; before
+  that Ed25519 + ML-DSA-44). The ML-DSA code is tested on its portable and x86 AVX2 paths
+  (Intel Core i5-14600KF) and checked byte for byte against a second, independent
+  implementation (`tests/mldsa_crosscheck.rs`). Its ARM (NEON) path was tested natively with
+  ML-DSA-44 and runs in the tests on any ARM machine, but has not been run with ML-DSA-87 yet.
+  SLH-DSA has no second implementation to compare with in this repository yet.
 - Continuous integration: formatting, lints and every test on Linux and Windows for every
   change (`.github/workflows/ci.yml`).
 
@@ -50,7 +53,7 @@ Open:
 ## Before launch
 
 - At least one long-running seed node, with its address built into the software.
-- The final genesis. The current one (difficulty about 35, time 1796359482) is provisional.
+- The final genesis. The current one (difficulty about 35, time 1796723274) is provisional.
 - A test between machines in different places over the internet. So far:
   - a five-node network in Docker on one computer (sync, relay, payments, a split and its
     reorganisation, restarts; 2026-12-07), see [TESTNET.md](../contrib/docker/TESTNET.md);
@@ -59,6 +62,10 @@ Open:
     single address, 1,500 payments relayed to all three in seconds and mined, a machine
     switched off hard, a node restarted while its peer was gone, a full reboot, and a Windows
     node joining them.
+
+  Both were run with the earlier Ed25519 + ML-DSA-44 signatures (payments about 4 KB). With
+  ML-DSA-87 + SLH-DSA payments are about 37 KB and take about 0.4 s to sign, so these tests,
+  above all the 1,500-payment flood, should be repeated.
 - Mining on a graphics card on a Linux server with a real card (the steps are in
   [SERVER.md](SERVER.md) but have not been run on such a server yet).
 

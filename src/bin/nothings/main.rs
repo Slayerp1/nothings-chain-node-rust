@@ -155,13 +155,7 @@ fn write_address_list(dir: &Path, w: &Wallet, count: u32) {
 fn open_chain(dir: &Path, net: &Net, regtest: bool) -> PersistentChain {
     let data = dir.join(net.name);
     private_dir(&data);
-    let genesis = if regtest {
-        let mut g = genesis::build(&net.params, 1_700_000_000, b"regtest", 0);
-        assert!(g.mine());
-        g
-    } else {
-        genesis::mainnet()
-    };
+    let genesis = if regtest { genesis::regtest(&net.params) } else { genesis::mainnet() };
     PersistentChain::open(net.params.clone(), &data, &genesis, now()).unwrap_or_else(|e| {
         let hint = match e.to_string() {
             s if s.contains("ocked") => " (is a node already running on this folder? stop it with `nothings stop`)",
@@ -219,7 +213,7 @@ fn version() {
     println!("  {}  {}", dim("commit    "), cli::COMMIT.unwrap_or("unknown"));
     println!("  {}  {} {} ({} build)", dim("built for "), std::env::consts::OS, std::env::consts::ARCH, if cfg!(debug_assertions) { "debug" } else { "release" });
     println!("  {}  {}", dim("protocol  "), nothings_chain::net::wire::PROTOCOL_VERSION);
-    println!("  {}  Ed25519 + ML-DSA-44, both must be valid", dim("signatures"));
+    println!("  {}  ML-DSA-87 + SLH-DSA-SHA2-256s, both must be valid", dim("signatures"));
     println!("  {}  {}…", dim("genesis   "), &block_hex(&genesis)[..16]);
     println!("  {}  {} units per coin, {} nonblocks to spend a mined coin", dim("money     "), nothings_chain::params::COIN, net.params.coinbase_maturity);
 }

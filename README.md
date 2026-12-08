@@ -12,16 +12,22 @@ computers arrive. It is written from scratch in Rust.
 ## What makes it different
 
 **Every payment is signed twice.** A Bitcoin payment carries one signature. A Nothings
-payment carries two signatures, made with two different methods:
+payment carries two signatures, made with two different methods. Both resist quantum
+computers, and they are built on unrelated mathematics:
 
-- **Ed25519**: a proven method in wide use today (SSH keys, many cryptocurrency wallets);
-- **ML-DSA-44**: a newer method standardised in 2024 by the US standards institute NIST
-  (FIPS 204), built to resist quantum computers.
+- **ML-DSA-87**: a lattice-based method standardised in 2024 by the US standards institute
+  NIST (FIPS 204);
+- **SLH-DSA-SHA2-256s**: a hash-based method, also a 2024 NIST standard (FIPS 205). Its
+  security rests on nothing but the SHA-2 hash function, the most conservative choice there
+  is.
 
 The network accepts a payment only if **both** signatures are correct. To steal coins, an
-attacker would have to break both methods at once: a quantum computer can break the first
-but not the second, and if a flaw is ever found in the newer method, the first still
-protects you.
+attacker would have to break both methods at once: if a flaw is ever found in one of them,
+the other still protects you. Both are at NIST's highest security level (category 5, about
+256 bits). Bitcoin's signatures, by contrast, would fall to a large quantum computer.
+
+The price is size: a payment input with its two keys and signatures is about 37 KB, against
+about 0.1 KB in Bitcoin, so the chain grows faster and fees per payment are higher.
 
 **Every connection between nodes is encrypted**, also with a classical and a quantum-safe
 method together, so traffic recorded today cannot be read later either.
@@ -78,8 +84,8 @@ connections, the listen address and the data folder.
 
 ![Settings tab](docs/images/settings.png)
 
-**Terminal node.** The same node without a window, for servers: `nothings status` shows
-height, peers, mining and balance of the running node.
+**Terminal node.** The same node without a window, for servers. `nothings version` shows the
+signature methods; `nothings status` shows height, peers, mining and balance of the running node.
 
 ![The nothings terminal program](docs/images/terminal.png)
 

@@ -45,7 +45,7 @@ fn derivation_is_pinned() {
     let w = Wallet::from_phrase(ZERO_PHRASE).unwrap();
     let a = w.address(&Params::mainnet());
     assert!(a.starts_with("Noth") && a.len() == 54, "{a}");
-    assert_eq!(a, "Noth3CYQJpdFZ4DQqDBLo8oGoYGmjrymeJ8YN1GWRPkyNUBF2Tx6Gj");
+    assert_eq!(a, "Noth4N2s4E5vH1Gvjr2hHSkEPQy1y5tvXY8VaYLkcFdeNhi1BRB3Dg");
     assert_eq!(address::decode(&Params::mainnet(), &a).unwrap(), w.lock());
 }
 

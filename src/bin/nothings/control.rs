@@ -265,7 +265,7 @@ const FLOOD_FANOUT: usize = 20;
 /// What each flood payment carries, in units (0.001 coin).
 const FLOOD_PIECE: u64 = 100_000;
 /// Upper bound on the bytes one hybrid signature adds to an input.
-const SIGNATURE_BYTES: usize = 2_600;
+const SIGNATURE_BYTES: usize = nothings_chain::keys::SIG_BYTES + 16;
 
 /// Test network only: send `count` small payments to `targets` in turn, as fast as this node
 /// can sign them. Mature coins of the first address are split into pieces of 0.001 coin,
@@ -315,19 +315,31 @@ fn flood(ctx: &Ctx, count: usize, targets: &[Hash256]) -> Result<String, String>
             continue;
         }
         splits += 1;
-        for vout in 0..pieces as u32 {
-            let to = targets[next_target % targets.len()];
-            next_target += 1;
-            let mut pay = Transaction {
-                version: Transaction::VERSION,
-                inputs: vec![TxIn::key(OutPoint { txid: split_id, vout }, pk.clone())],
-                outputs: vec![TxOut { value: 0, lock: to }],
-                memo: Vec::new(),
-                lock_time: 0,
-            };
-            pay.outputs[0].value = FLOOD_PIECE - fee_for(pay.encode().len(), 1);
-            let mut pst = Pst { tx: pay, amounts: vec![FLOOD_PIECE] };
-            wallet.sign_pst(&mut pst, &ctx.net.params);
+        let mut pays: Vec<Pst> = (0..pieces as u32)
+            .map(|vout| {
+                let to = targets[next_target % targets.len()];
+                next_target += 1;
+                let mut pay = Transaction {
+                    version: Transaction::VERSION,
+                    inputs: vec![TxIn::key(OutPoint { txid: split_id, vout }, pk.clone())],
+                    outputs: vec![TxOut { value: 0, lock: to }],
+                    memo: Vec::new(),
+                    lock_time: 0,
+                };
+                pay.outputs[0].value = FLOOD_PIECE - fee_for(pay.encode().len(), 1);
+                Pst { tx: pay, amounts: vec![FLOOD_PIECE] }
+            })
+            .collect();
+        // One payment has one input, so sign the payments themselves on every core: an
+        // SLH-DSA signature takes a good part of a second.
+        let per_thread = pays.len().div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get())).max(1);
+        std::thread::scope(|s| {
+            for chunk in pays.chunks_mut(per_thread) {
+                let (wallet, params) = (&wallet, &ctx.net.params);
+                s.spawn(move || chunk.iter_mut().for_each(|p| _ = wallet.sign_pst(p, params)));
+            }
+        });
+        for pst in pays {
             bytes += pst.tx.encode().len();
             match ctx.node.submit_tx(pst.tx) {
                 Ok(_) => sent += 1,

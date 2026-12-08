@@ -17,15 +17,27 @@ pub fn build(params: &Params, time: u64, message: &[u8], nonce: u32) -> Nonblock
     b
 }
 
+/// The regtest genesis (mined on the spot: regtest difficulty is trivial). Its time changes
+/// whenever the transaction format does, so a data folder from an older format is refused
+/// (`WrongGenesis`) instead of failing to decode.
+pub fn regtest(params: &Params) -> Nonblock {
+    let mut g = build(params, REGTEST_TIME, b"regtest", 0);
+    assert!(g.mine(), "regtest difficulty is trivial");
+    g
+}
+
+/// 3: ML-DSA-87 + SLH-DSA transactions (was 1_700_000_000 with Ed25519 + ML-DSA-44).
+pub const REGTEST_TIME: u64 = 1_700_000_003;
+
 /// Frozen mainnet genesis (see `GENESIS` constants below, filled by mining).
 pub fn mainnet() -> Nonblock {
     build(&Params::mainnet(), MAINNET_TIME, MAINNET_MESSAGE, MAINNET_NONCE)
 }
 
-pub const MAINNET_TIME: u64 = 1_796_359_482;
-pub const MAINNET_NONCE: u32 = 2_055_795_551;
+pub const MAINNET_TIME: u64 = 1_796_723_274;
+pub const MAINNET_NONCE: u32 = 1_623_624_844;
 /// Nonblock hash in the conventional reversed (big-endian) display order.
-pub const MAINNET_HASH_HEX: &str = "00000000030962d76f5a05fd0346b37616d1e35d8e7773cb0c8db6227f3c962e";
+pub const MAINNET_HASH_HEX: &str = "00000000001a696fdb1932a016d6a91569e21fca38a7d570027883015ee4795d";
 
 #[cfg(test)]
 mod tests {
