@@ -19,7 +19,17 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      # The repository uses SHA-256 object names, which actions/checkout cannot fetch yet.
+      - name: Checkout
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n\r')
+          git -c http.extraheader="AUTHORIZATION: basic $AUTH" fetch -q --depth=1 "https://github.com/${{ github.repository }}" "${{ github.ref }}"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
