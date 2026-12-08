@@ -9,7 +9,10 @@ First public version. Pre-launch: the genesis is provisional and the code is una
 - Storage: block files with a database index, crash recovery, reindex, pruning.
 - Network: post-quantum encrypted transport, headers-first sync, an address book that resists
   poisoning, and connections shaped like Bitcoin Core's: listening by default, 8 ordinary and
-  2 nonblocks-only outbound peers, the public address learned from peers.
+  2 nonblocks-only outbound peers, the public address learned from peers. On a busy machine
+  the connection manager no longer dials twice for one slot nor drops a good peer in place of
+  one it already closed, and an address tried in the last ten minutes is put last rather
+  than never used (as in Bitcoin Core).
 - `nothings`: the terminal node with wallet, CPU/GPU miner and commands for a running node;
   static Linux builds (x86_64, aarch64) and a hardened systemd service.
 - Nothings Core: the desktop app with wallet, miner, contracts and settings.

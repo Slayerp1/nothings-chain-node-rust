@@ -289,28 +289,42 @@ impl AddrMan {
     }
 
     /// Pick an address to dial: from `tried` about half the time, never one of the
-    /// `avoid` groups (we already have an outbound peer there), never one tried in the
-    /// last ten minutes.
+    /// `avoid` groups (we already have an outbound peer there), and one tried in the
+    /// last ten minutes only when there is nothing else.
     pub fn select(&self, rng: &mut dyn FnMut() -> u64, avoid: &HashSet<Group>, now: u64) -> Option<SocketAddr> {
+        self.select_where(rng, avoid, now, &|_| true)
+    }
+
+    /// `select`, passing over addresses `ok` rejects (ones we are connected to or already
+    /// dialling): a pick the caller cannot use must not crowd out one it can.
+    pub fn select_where(&self, rng: &mut dyn FnMut() -> u64, avoid: &HashSet<Group>, now: u64, ok: &dyn Fn(&SocketAddr) -> bool) -> Option<SocketAddr> {
         if self.info.is_empty() {
             return None;
         }
         let n_tried = self.info.values().filter(|i| i.tried).count();
         let prefer_tried = n_tried > 0 && (n_tried == self.info.len() || rng().is_multiple_of(2));
         let tables: [&Vec<Option<SocketAddr>>; 2] = if prefer_tried { [&self.tried, &self.new] } else { [&self.new, &self.tried] };
+        // As in Bitcoin Core, an address tried in the last ten minutes comes last, not never:
+        // on a small network it may be the only one there is, and one slow handshake must not
+        // leave a node without peers for ten minutes.
+        let mut recent = None;
         for table in tables {
             let len = table.len();
             let start = (rng() as usize) % len;
             for k in 0..len {
                 let Some(a) = table[(start + k) % len] else { continue };
+                if avoid.contains(&group_of(&a)) || !ok(&a) {
+                    continue;
+                }
                 let i = &self.info[&a];
-                if avoid.contains(&group_of(&a)) || (i.last_try > 0 && now.saturating_sub(i.last_try) < 600) {
+                if i.last_try > 0 && now.saturating_sub(i.last_try) < 600 {
+                    recent = recent.or(Some(a));
                     continue;
                 }
                 return Some(a);
             }
         }
-        None
+        recent
     }
 
     /// An address we have never connected to (still in `new`), for a feeler
@@ -543,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_avoids_groups_we_already_use_and_recently_tried_addresses() {
+    fn selection_avoids_groups_we_already_use_and_puts_recently_tried_addresses_last() {
         let mut m = man(4);
         let src = a(9, 9, 9, 1);
         let g1: Vec<NetAddr> = (0..20u8).map(|i| na(a(50, 1, i, 8333))).collect();
@@ -558,13 +572,25 @@ mod tests {
         }
         let both: HashSet<Group> = HashSet::from([group_of(&g1[0].addr), group_of(&g2[0].addr)]);
         assert!(m.select(&mut rng, &both, NOW).is_none());
-        // Recently tried: skipped for ten minutes.
-        let only = a(52, 3, 1, 8333);
-        let mut one = man(5);
-        one.add(&[na(only)], &src, NOW);
-        one.attempt(&only, NOW);
-        assert!(one.select(&mut rng, &HashSet::new(), NOW + 60).is_none());
-        assert_eq!(one.select(&mut rng, &HashSet::new(), NOW + 601), Some(only));
+        // Recently tried: passed over for ten minutes while anything else is left,
+        // still offered when it is the only address there is.
+        let (tried, fresh) = (a(52, 3, 1, 8333), a(53, 4, 1, 8333));
+        let mut two = man(5);
+        two.add(&[na(tried), na(fresh)], &src, NOW);
+        two.attempt(&tried, NOW);
+        for _ in 0..50 {
+            assert_eq!(two.select(&mut rng, &HashSet::new(), NOW + 60), Some(fresh));
+        }
+        let only_fresh_group: HashSet<Group> = HashSet::from([group_of(&fresh)]);
+        assert_eq!(two.select(&mut rng, &only_fresh_group, NOW + 60), Some(tried), "the only one left");
+        let picks: HashSet<SocketAddr> = (0..50).filter_map(|_| two.select(&mut rng, &HashSet::new(), NOW + 601)).collect();
+        assert_eq!(picks.len(), 2, "after ten minutes both are ordinary candidates again");
+        // An address the caller cannot use (already connected) never hides the one it can,
+        // even a recently tried one.
+        for _ in 0..50 {
+            assert_eq!(two.select_where(&mut rng, &HashSet::new(), NOW + 60, &|x| *x != fresh), Some(tried));
+        }
+        assert_eq!(two.select_where(&mut rng, &HashSet::new(), NOW + 60, &|_| false), None);
     }
 
     #[test]

@@ -801,7 +801,10 @@ fn a_burst_of_connections_cannot_overshoot_the_limits() {
     }
     std::thread::sleep(Duration::from_millis(300));
     assert!(a.inbound_connections() <= 8);
-    assert!(a.accepted_connections() <= 8, "accepted {} of 500", a.accepted_connections());
+    // On a slow machine the loop outlasts the handshake grace, and the node rightly drops
+    // sockets stuck in their handshake for newcomers: each of those is one more accepted.
+    let (accepted, evicted) = (a.accepted_connections(), a.evicted_connections());
+    assert!(accepted <= 8 + evicted, "accepted {accepted} of 500 with {evicted} evicted");
 }
 
 #[test]
@@ -1049,7 +1052,11 @@ fn a_record_tampered_with_inside_the_channel_drops_the_peer() {
 use nothings_chain::net::addrman::{AddrManConfig, NetAddr};
 
 fn local_book() -> AddrManConfig {
-    AddrManConfig { allow_local: true, ..AddrManConfig::default() }
+    // Every test address is 127.0.0.1 from the same source, and Bitcoin's layout puts all of
+    // them in one bucket of 64 slots: two or three of them collide a few percent of the time,
+    // and a node that silently lost an address waits for a peer it cannot reach. Here one
+    // source still fills at most 4096 slots, but they are all in one roomy bucket.
+    AddrManConfig { allow_local: true, new_buckets: 16, tried_buckets: 16, bucket_size: 4096, new_buckets_per_source_group: 1, ..AddrManConfig::default() }
 }
 
 fn disc(cfg: NodeConfig) -> NodeConfig {
@@ -1420,6 +1427,12 @@ fn version_with(nonce: u64, relay: bool, seen_ip: Option<IpAddr>) -> Message {
 #[test]
 fn the_outside_address_is_learned_from_the_peers_we_dial() {
     use std::net::TcpListener;
+    // The peers need different addresses. Linux and Windows answer on all of 127.0.0.0/8;
+    // macOS has only 127.0.0.1 unless an alias is added, so the test cannot run there.
+    if TcpListener::bind(("127.0.0.2", 0)).is_err() {
+        eprintln!("skipped: 127.0.0.2 is not available on this machine");
+        return;
+    }
     let da = tempfile::tempdir().unwrap();
     let a = start(da.path(), &[], disc(NodeConfig { target_outbound: 0, ..config() }));
     let port = a.local_addr().unwrap().port();

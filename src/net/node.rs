@@ -994,14 +994,21 @@ impl Shared {
     }
 }
 
-/// One dial attempt, run to the end of the connection.
-async fn dial_once(shared: Arc<Shared>, addr: SocketAddr, kind: Dial) {
+/// One dial attempt, run to the end of the connection. The dial is recorded here, before
+/// the returned future first runs: on a busy machine the task may start only after the
+/// manager's next round, which must already see it (or it dials a second peer, or the
+/// same address twice).
+fn begin_dial(shared: &Arc<Shared>, addr: SocketAddr, kind: Dial) -> impl Future<Output = ()> + Send + 'static {
     shared.dialing.lock().expect("dialing").insert(addr);
     match kind {
         Dial::Feeler => drop(shared.feelers.lock().expect("feelers").insert(addr)),
         Dial::BlockOnly => drop(shared.block_dialing.lock().expect("dialing").insert(addr)),
         Dial::Full => {}
     }
+    dial_once(shared.clone(), addr, kind)
+}
+
+async fn dial_once(shared: Arc<Shared>, addr: SocketAddr, kind: Dial) {
     shared.addrman.lock().expect("addrman").attempt(&addr, shared.now());
     if let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
         run_peer(shared.clone(), stream, addr, false, None, kind == Dial::BlockOnly).await;
@@ -1042,7 +1049,9 @@ async fn manager_loop(shared: Arc<Shared>, mut anchors: Vec<SocketAddr>) {
         let feelers: HashSet<SocketAddr> = shared.feelers.lock().expect("feelers").clone();
         let (connected, outbound, block_peers): (HashSet<SocketAddr>, Vec<Arc<Peer>>, usize) = {
             let peers = shared.peers.lock().expect("peers");
-            let out = || peers.values().filter(|p| !p.inbound && !feelers.contains(&p.addr));
+            // A peer we closed may linger in the map for a moment on a busy machine; counting it
+            // would make the next round close a second, good peer in its place.
+            let out = || peers.values().filter(|p| !p.inbound && !feelers.contains(&p.addr) && !p.closed.load(Ordering::Relaxed));
             (peers.values().map(|p| p.addr).collect(), out().filter(|p| !p.block_only).cloned().collect(), out().filter(|p| p.block_only).count())
         };
         let mut outbound_addrs: Vec<SocketAddr> = shared.peers.lock().expect("peers").values().filter(|p| !p.inbound).map(|p| p.addr).collect();
@@ -1079,12 +1088,12 @@ async fn manager_loop(shared: Arc<Shared>, mut anchors: Vec<SocketAddr>) {
                 let book = shared.addrman.lock().expect("addrman");
                 // When the tip is stale, an address a feeler just probed is still a fine candidate.
                 let when = if stale { u64::MAX } else { now };
-                (0..8).find_map(|_| book.select(&mut os_rng, &avoid, when).filter(&usable))
+                book.select_where(&mut os_rng, &avoid, when, &usable)
             });
             if let Some(addr) = pick {
                 picked.insert(addr);
                 outbound_addrs.push(addr);
-                tokio::spawn(dial_once(shared.clone(), addr, Dial::Full));
+                tokio::spawn(begin_dial(&shared, addr, Dial::Full));
             }
         }
         // Ordinary peers first (as in Bitcoin Core): a node whose only connection carries
@@ -1097,16 +1106,17 @@ async fn manager_loop(shared: Arc<Shared>, mut anchors: Vec<SocketAddr>) {
             let pick = anchors.iter().position(&usable).map(|i| anchors.remove(i)).or_else(|| {
                 let avoid: HashSet<Group> = outbound_addrs.iter().chain(dialing.iter()).map(group_of).filter(|g| *g != [0; 5]).collect();
                 let book = shared.addrman.lock().expect("addrman");
-                (0..8).find_map(|_| book.select(&mut os_rng, &avoid, now).filter(&usable))
+                book.select_where(&mut os_rng, &avoid, now, &usable)
             });
             if let Some(addr) = pick {
                 picked.insert(addr);
-                tokio::spawn(dial_once(shared.clone(), addr, Dial::BlockOnly));
+                tokio::spawn(begin_dial(&shared, addr, Dial::BlockOnly));
             }
         }
         // Every ordinary peer is gone and only nonblocks-only ones are left (on a small network,
-        // or after an outage): after a while, redial one of them as an ordinary peer.
-        if !have_full && pending_dials == 0 && block_peers > 0 {
+        // or after an outage): after a while, redial one of them as an ordinary peer. Failed
+        // dials to dead addresses in the meantime do not reset the wait.
+        if !have_full && block_peers > 0 {
             let since = *no_full_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= shared.cfg.manage_interval * 30 {
                 no_full_since = None;
@@ -1115,9 +1125,11 @@ async fn manager_loop(shared: Arc<Shared>, mut anchors: Vec<SocketAddr>) {
                     p.close();
                     let (shared, addr) = (shared.clone(), p.addr);
                     tokio::spawn(async move {
-                        // Let the old connection go first: the peer would refuse a second one.
+                        // Let the old connection go first: the peer would refuse a second one,
+                        // and its end clears the address from `dialing`. Meanwhile the book does
+                        // not offer it (it was tried moments ago), so nobody else dials it.
                         shared.nap(Duration::from_secs(1)).await;
-                        dial_once(shared, addr, Dial::Full).await;
+                        begin_dial(&shared, addr, Dial::Full).await;
                     });
                 }
             }
@@ -1132,7 +1144,7 @@ async fn manager_loop(shared: Arc<Shared>, mut anchors: Vec<SocketAddr>) {
             let me = *shared.advertise.lock().expect("advertise");
             let pick = shared.addrman.lock().expect("addrman").select_new(&mut os_rng, now).filter(|a| !connected.contains(a) && !dialing.contains(a) && !picked.contains(a) && Some(*a) != me);
             if let Some(addr) = pick {
-                tokio::spawn(dial_once(shared.clone(), addr, Dial::Feeler));
+                tokio::spawn(begin_dial(&shared, addr, Dial::Feeler));
             }
         }
         if last_save.elapsed() > Duration::from_secs(60) {
