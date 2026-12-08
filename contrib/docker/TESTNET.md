@@ -1,7 +1,8 @@
 # A test network in Docker
 
-Five nodes of the test network (regtest: fast nonblocks, worthless coins) in a private Docker
-network on this computer. Each node has its own wallet, made at its first start, and its own
+Five nodes of the private test network (regtest: a nonblock every few seconds, worthless
+coins) running in Docker on this computer, to watch the network at work: payments travelling,
+two miners competing, the chain splitting and joining again. Each node has its own wallet, made at its first start, and its own
 data volume. Two of them mine, so they compete and the chain reorganises now and then.
 
 ```

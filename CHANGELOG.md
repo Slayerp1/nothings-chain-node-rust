@@ -1,5 +1,14 @@
 # Changes
 
+## Unreleased
+
+- Miner: a nonblock found on a tip that has already moved on is no longer submitted, so with
+  many threads on a fast network the "stale" counter no longer counts races between our own
+  threads.
+- Network: the height shown for a peer now follows it as it syncs (from the headers and
+  nonblocks it sends and asks for), instead of staying at the height it had when it connected.
+- README: screenshots of Nothings Core and the terminal node.
+
 ## 0.2.0 (2026-12-08)
 
 First public version. Pre-launch: the genesis is provisional and the code is unaudited.

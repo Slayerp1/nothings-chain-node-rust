@@ -1,77 +1,158 @@
 # Nothings
 
-A proof-of-work chain with hybrid post-quantum signatures, written from scratch in Rust.
+Nothings is a cryptocurrency, built like Bitcoin, that is designed to stay safe when quantum
+computers arrive. It is written from scratch in Rust.
 
-Every spend needs two signatures, one classical (Ed25519) and one post-quantum (ML-DSA-44).
-There is no scripting language: shared wallets, time locks and swaps between chains are built
-from a few fixed parts. Every peer connection is encrypted with a hybrid post-quantum key
-exchange. Supply is capped at exactly 21,443,252 coins, with no premine.
+> **Not launched yet.** The main network has not started, the code has not been audited by
+> an outside party, and the coins have no value. Try it, test it, but do not put real money
+> into it.
 
-> **Experimental.** The code has not been independently audited and the main network has not
-> launched. Do not put real value on it yet.
+![Nothings Core, the desktop app: node, wallet and miner in one window](docs/images/node.png)
 
-## What is in this repository
+## What makes it different
 
-| Program | What it is |
+**Every payment is signed twice.** A Bitcoin payment carries one signature. A Nothings
+payment carries two signatures, made with two different methods:
+
+- **Ed25519**: a proven method in wide use today (SSH keys, many cryptocurrency wallets);
+- **ML-DSA-44**: a newer method standardised in 2024 by the US standards institute NIST
+  (FIPS 204), built to resist quantum computers.
+
+The network accepts a payment only if **both** signatures are correct. To steal coins, an
+attacker would have to break both methods at once: a quantum computer can break the first
+but not the second, and if a flaw is ever found in the newer method, the first still
+protects you.
+
+**Every connection between nodes is encrypted**, also with a classical and a quantum-safe
+method together, so traffic recorded today cannot be read later either.
+
+**No scripting language.** Shared wallets (for example 2 of 3 people must sign), savings
+locked until a date, and swaps with other blockchains are built from a few fixed, tested
+parts instead of a programming language. Fewer moving parts means fewer ways to break it.
+
+**Fixed supply:** exactly 21,443,252 coins, no premine. New coins come only from mining.
+
+A block on this chain is called a **nonblock**. It plays the same role as a block in Bitcoin.
+
+## The programs
+
+| Program | For whom |
 |---|---|
-| `nothings` | The node, run from a terminal: wallet, miner (CPU and GPU), peer-to-peer network. For servers and desktops. |
-| `nothings-core` | Nothings Core, the desktop app: node, wallet, miner and contracts in one window. |
+| **Nothings Core** (`nothings-core`) | The desktop app for Windows: wallet, miner and node in one window. |
+| **`nothings`** | The node for the terminal and for servers: wallet, miner on the processor or graphics card, and the connection to the network. |
 
-Both are built from the same library (`src/`), which holds every consensus rule.
+## How it looks
 
-## Quick start
+The pictures below were taken on the private test network (`--regtest`), so the amounts are
+test coins.
 
-Download the archive for your system from [Releases](../../releases), or build it yourself
-(current stable Rust from <https://rustup.rs>):
+**First start.** Nothings Core creates a wallet or restores one from its 24 words.
 
+![First start: create a new wallet or restore one](docs/images/welcome.png)
+
+**Sending.** Before anything leaves the wallet, the app shows the address, the amount, the fee
+and the message, and asks you to confirm.
+
+![Review of a payment before it is sent](docs/images/send.png)
+
+**Receiving.** Your address as text and as a QR code.
+
+![Receive: address and QR code](docs/images/receive.png)
+
+**Activity.** Every payment in and out, with mined coins marked.
+
+![Payment history](docs/images/activity.png)
+
+**Mining.** Mine on the processor, the graphics card or both, choose the number of threads,
+and watch the speed, the nonblocks found and the estimated time to the next one.
+
+![Mining tab](docs/images/mining.png)
+
+**Peers.** The nodes you are connected to, their height and who called whom. You can add a
+node by its address.
+
+![Peers tab](docs/images/peers.png)
+
+**Settings.** Language (English or Russian), theme, scale, mining on start, incoming
+connections, the listen address and the data folder.
+
+![Settings tab](docs/images/settings.png)
+
+**Terminal node.** The same node without a window, for servers: `nothings status` shows
+height, peers, mining and balance of the running node.
+
+![The nothings terminal program](docs/images/terminal.png)
+
+## Getting started
+
+Download the files for your system from the [Releases](https://github.com/ailewang/nothings-chain-node-rust/releases) page.
+
+**Windows:** unpack the zip and start `nothings-core.exe`. The app creates a wallet, shows you
+24 words to write down, connects to the network and can mine.
+
+**Linux server:** see [docs/SERVER.md](docs/SERVER.md). In short:
+
+```sh
+tar xzf nothings-0.2.0-linux-x86_64.tar.gz
+cd nothings-0.2.0-linux-x86_64
+sudo sh install.sh ./nothings
+sudo nothingsctl wallet new
+sudo systemctl enable --now nothings
 ```
+
+**From the terminal (any system):**
+
+```sh
+nothings wallet new      # create a wallet; write down the 24 words it shows
+nothings node --mine     # run the node and mine
+nothings status          # in a second terminal: height, peers, balance
+nothings help            # every command
+```
+
+The node accepts connections from other nodes on port 9000. Open that port in your firewall
+or router if you want others to reach you; the node also works without it.
+
+To experiment without touching the real network, add `--regtest`: it starts a private test
+network where nonblocks come every few seconds and coins are worthless.
+
+**Build it yourself** (needs Rust from <https://rustup.rs>):
+
+```sh
 cargo build --release
 ```
 
-Then:
-
-```
-nothings wallet new          # writes 24 recovery words to a private file
-nothings node --mine         # run the node and mine; peers can connect on port 9000
-nothings status              # from another terminal
-nothings help                # every command
-```
-
-Or start `nothings-core` and follow the window. A throwaway test network with worthless coins
-runs with `--regtest`.
-
-A Linux server (static builds for x86_64 and ARM, a hardened systemd service, GPU mining):
-[docs/SERVER.md](docs/SERVER.md).
+The programs appear in `target/release`.
 
 ## Documents
 
-| | |
+| Document | What you find there |
 |---|---|
-| [docs/WHITEPAPER.md](docs/WHITEPAPER.md) | How the system works: money, transactions, signatures, network, security |
-| [docs/DESIGN.md](docs/DESIGN.md) | Engineering detail: formats, storage, mempool, P2P, every decision and its test |
-| [docs/SERVER.md](docs/SERVER.md) | Running a node on a Linux server, firewall, GPU mining |
-| [docs/MEMO.md](docs/MEMO.md) | Messages and small images in transactions |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Status, what is left before launch, build and test commands |
-| [contrib/docker/TESTNET.md](contrib/docker/TESTNET.md) | A five-node test network in Docker |
+| [Whitepaper](docs/WHITEPAPER.md) | How Nothings works, for anyone: coins, payments, signatures, network, risks |
+| [Running a server](docs/SERVER.md) | Linux install, firewall, mining on a graphics card |
+| [Messages in payments](docs/MEMO.md) | Attaching text or a small picture to a payment |
+| [Status](docs/ROADMAP.md) | What is finished, what is left before launch, how it was tested |
+| [Design](docs/DESIGN.md) | Engineering detail for developers: formats, storage, network, every decision |
+| [Test network in Docker](contrib/docker/TESTNET.md) | Five nodes on one computer, to watch the network at work |
 
-## Layout
+## Repository layout
 
 ```
-src/                 the library: consensus, storage, mempool, network, wallet, miner
-src/bin/nothings/    the terminal node
-src/bin/nothings-core/  the desktop app
-crates/gpu/          OpenCL mining kernel (the only unsafe code, kept apart)
-tests/               consensus, reorganisation, storage, network, fuzzing, scale
-contrib/linux/       systemd service and installer
-contrib/docker/      five-node test network
-assets/              icons and fonts of the desktop app
-docs/                documents listed above
+src/                     the core library: all rules of the chain, storage, network, wallet, miner
+src/bin/nothings/        the terminal node
+src/bin/nothings-core/   the desktop app
+crates/gpu/              graphics card mining (OpenCL)
+tests/                   tests: rules, chain switches, storage, network, fuzzing, load
+contrib/linux/           systemd service and installer for servers
+contrib/docker/          five-node test network
+contrib/release/         script that builds the release files
+assets/                  icons and fonts of the desktop app
+docs/                    the documents above
 ```
 
-## Contributing and security
+## Security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities privately as described in
-[SECURITY.md](SECURITY.md), never in a public issue.
+Found a vulnerability? Report it privately as described in [SECURITY.md](SECURITY.md), not in
+a public issue. To contribute code, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

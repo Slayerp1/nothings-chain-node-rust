@@ -1,15 +1,19 @@
-# Memo: messages and small images in a transaction
+# Messages and small pictures in a payment (memo)
 
-Every transaction can carry a `memo`: up to **64 KiB of raw bytes** (consensus
-limit), covered by the signatures and part of the txid. The node relays memos up
-to **32 KiB** by default (policy, adjustable without a fork).
+Every payment can carry a **memo**: a short text or a small picture stored on the
+chain together with the payment. It is signed like the rest of the payment, so
+nobody can change it afterwards, and **everyone can read it, forever**.
 
-## Raw bytes, not base64
+- The rules of the chain allow up to **64 KiB** per memo.
+- Nodes pass on memos up to **32 KiB** by default. This is each node's own policy
+  and can change without changing the rules.
 
-The memo is a byte string. Put the image bytes in as they are (WebP, PNG, JPEG,
-GIF). Base64 makes data a third larger and fees are charged per byte, so it only
-costs more. A wallet or website base64-encodes the bytes for display (for
-example in a `data:` URL), never for storage on the chain.
+## Store raw bytes, not base64
+
+A memo is plain bytes. Put a picture in as its file bytes (WebP, PNG, JPEG,
+GIF). Base64 makes data a third larger, and fees are paid per byte, so it only
+costs more. A wallet or website may convert to base64 to display the picture
+(for example in a `data:` URL), never to store it on the chain.
 
 ## Rough sizes (typical)
 
@@ -19,15 +23,15 @@ example in a `data:` URL), never for storage on the chain.
 | 128x128 | 5-12 KB | 15-30 KB | 8-15 KB |
 | 256x256 | 15-40 KB | 50-120 KB (too big) | 20-45 KB |
 
-Anything over 32 KiB will not be relayed by default nodes; over 64 KiB it is not
+Anything over 32 KiB is not passed on by default nodes; over 64 KiB it is not
 valid at all. Prefer WebP and strip metadata (EXIF) before sending: it makes the
 image smaller and does not publish location data forever.
 
 ## Cost, and what really limits spam
 
-Fees are per byte of the whole transaction (about 4 kB, mostly signatures, plus
-the memo). At the floor of 10 units per kB a 20 KB image costs about 250 units,
-0.0000025 coin.
+Fees are paid per byte of the whole payment: about 4 kB for the payment itself
+(mostly the two signatures) plus the memo. At the minimum of 10 units per kB, a
+payment with a 20 KB picture costs about 240 units, 0.0000024 coin.
 
 Be clear about how weak that brake is. Filling a whole 4 MB nonblock at the
 floor costs 40 000 units (0.0004 coin) against a subsidy of 53.6 coin per

@@ -1,5 +1,9 @@
 # Nothings Chain: design
 
+The engineering reference, for developers: formats, storage, network, and every
+decision with the test that holds it. For a plain-language overview read the
+[whitepaper](WHITEPAPER.md) first.
+
 Goal: a Bitcoin-style proof-of-work node written from scratch in Rust (no
 Bitcoin Core code), with Nothings' own parameters. Where Bitcoin's behaviour
 is a known weakness, we deviate on purpose and say so below.
@@ -35,8 +39,8 @@ Identical in spirit and format:
 Deliberate deviations (fixes, not accidents):
 | Bitcoin | Nothings | Why |
 |---|---|---|
-| secp256k1 ECDSA/Schnorr | Ed25519, `verify_strict` | already used by the wallets/apps; deterministic, no malleable sigs |
-| HASH160 addresses | `sha256(pubkey)` lock | no RIPEMD dependency, 256-bit commitment |
+| secp256k1 ECDSA/Schnorr, one signature | two signatures on every input: Ed25519 (`verify_strict`) and ML-DSA-44; both are verified and both must be valid (section 3a) | a quantum computer breaks Ed25519 but not ML-DSA; a flaw in the young ML-DSA leaves Ed25519 standing |
+| HASH160 addresses | lock = domain-separated SHA-256 of both public keys | no RIPEMD dependency, 256-bit commitment, neither key can be swapped |
 | Script language | fixed templates in a policy tree (section 3b), no script | removes the largest consensus attack surface, keeps multisig, HTLC and time locks |
 | Merkle duplicate-last-node | odd node promoted, domain-separated | closes CVE-2012-2459 mutation |
 | Retarget off-by-one | measured over `interval - 1` gaps | exact 10 min average |
@@ -83,9 +87,9 @@ Deliberate deviations (fixes, not accidents):
 - **Speed:** 150 µs per input to verify (release, aarch64): a 50-input maximum-size transaction takes
   7.5 ms, a nonblock of about 1 000 inputs 0.15 s serial (less in parallel). The body digest is not
   cached across inputs; at this cost that does not matter.
-- **Platforms:** tested natively on aarch64 (NEON) and as an x86_64 binary under Rosetta, where the
-  AVX2 backend is NOT exercised (Rosetta does not report AVX2), so only the portable x86_64 path ran.
-  A real AVX2 machine has not been tested: run `cargo test --lib keys` on one before launch.
+- **Platforms:** all three backends are tested: aarch64 (NEON, natively), the portable path, and
+  AVX2 on a real x86_64 machine (Intel Core i5-14600KF: `known_answer_and_every_backend_agrees`
+  prints "AVX2 backend exercised"). CI runs the same tests on x86_64 Linux and Windows.
 - **Limits:** the library (libcrux-ml-dsa 0.0.12) is not independently audited. Throughput: about
   1 000 simple transactions per nonblock (about 1.7 tx/s); fees at the floor are 10 units per kB,
   about 0.0000004 coin per transaction. The floor is relay policy (`min_fee_per_kb`, 1 unit = 10^-8
@@ -554,6 +558,14 @@ Policy, not consensus: all of it can change without a fork.
     reached still works fully, it only does not take inbound peers.
   - *Windows binds the listening port exclusively* (no `SO_REUSEADDR` there, where it
     would let another program bind the same port and take our connections).
+  - *The connection manager holds up on a slow machine* (found by CI on small runners,
+    reproduced by running the network tests on one processor core, each fix tested):
+    a dial is recorded before its task starts, so the next round of the manager never
+    dials a second peer for the same slot or the same address twice; a peer the manager
+    has just closed is no longer counted, so it never closes a good one in its place; and
+    an address tried in the last ten minutes is offered last rather than never (as in
+    Bitcoin Core), skipping addresses that are connected or being dialled, so one slow
+    handshake cannot leave a small network's node short of peers.
 - **Eclipse defences, each with a test.** Inbound eviction: when the node is full,
   4 peers from distinct network groups are kept first, in an order set by a secret
   per-node key; then the 8 longest-connected and the 4 most recent nonblock and 4
@@ -564,8 +576,9 @@ Policy, not consensus: all of it can change without a fork.
   rotated). Feelers: every 2 min one never-tried address is dialled, handshaken and
   hung up, which promotes it to `tried` without using an outbound slot. DNS seeds
   (`dns_seeds`) are consulted only when the book holds fewer than 16 addresses.
-- **Limits of those defences.** Connections still in their handshake hold a slot but
-  cannot be evicted (they time out after `handshake_timeout`, 10 s), so raw sockets that never speak still cost honest peers a slot for that long; the eviction rule
+- **Limits of those defences.** A connection still in its handshake holds a slot; when the
+  node is full it is the first to go once it has been stuck for a second
+  (`HANDSHAKE_GRACE`), so silent sockets cannot lock honest peers out (tested); the eviction rule
   has no latency measure (Bitcoin also protects the lowest-ping peers); DNS seed
   answers are trusted for as long as the book is nearly empty, which is what a
   seed is; the stale-tip test uses a clock the test controls, not real 30 minutes.
@@ -628,7 +641,9 @@ Policy, not consensus: all of it can change without a fork.
    remains for tests (10-second spacing and a retarget every 10 nonblocks, so a
    local graphics card keeps finding nonblocks). Because mainnet is real, every consensus rule is still
    covered by tests and stage 7 hardening (fuzzing, audit) applies.
-6. No CI in the repository (owner's choice); run `cargo test` locally.
+6. CI (`.github/workflows/ci.yml`) runs formatting, lints and every test on Linux and
+   Windows for every change. macOS was dropped from CI because GitHub's macOS runners were
+   too often unavailable.
 
 ## 10. Roadmap
 

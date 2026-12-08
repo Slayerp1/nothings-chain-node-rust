@@ -1,34 +1,49 @@
 # Running a node on a Linux server
 
-The node is one file with no dependencies: the Linux builds are static (musl), so the same
-file runs on any distribution of the same processor type. Everything is done in the terminal;
-there is no web page and no port open to the internet other than the peer port you choose.
+This guide installs the `nothings` node on a Linux server as a background service that starts
+with the machine, keeps the chain, connects to other nodes and, if you want, mines.
+
+The node is a single file with no dependencies. The Linux builds are static (musl), so the same
+file runs on any distribution (Ubuntu, Debian, Fedora, ...) of the same processor type.
+Everything is done in the terminal: there is no web page, and the only port open to the
+internet is the peer port (9000).
+
+**Pick the archive** from the [Releases](https://github.com/ailewang/nothings-chain-node-rust/releases) page:
 
 | Server | Archive |
 |---|---|
 | Intel or AMD, 64-bit (`uname -m` says `x86_64`) | `nothings-<version>-linux-x86_64.tar.gz` |
 | ARM, 64-bit (`aarch64`: Ampere, Graviton, Raspberry Pi 4/5 with a 64-bit system) | `nothings-<version>-linux-aarch64.tar.gz` |
 
-The static builds mine on the processor only. Mining on a graphics card under Linux needs a
-native build (below) and the OpenCL driver of the card.
+The release files mine on the processor only. To mine on a graphics card, build the node on
+the server itself (see [Mining on a graphics card](#mining-on-a-graphics-card)).
 
 ## Install as a service (systemd)
 
-```
+```sh
 tar xzf nothings-0.2.0-linux-x86_64.tar.gz
 cd nothings-0.2.0-linux-x86_64
-sudo sh install.sh ./nothings
-sudo nothingsctl wallet new          # or: sudo nothingsctl wallet restore
-sudo systemctl enable --now nothings
+sudo sh install.sh ./nothings        # install the node and the service
+sudo nothingsctl wallet new          # create a wallet (or: sudo nothingsctl wallet restore)
+sudo systemctl enable --now nothings # start it now and at every boot
 sudo ufw allow 9000/tcp              # let other nodes connect (or your firewall's equivalent)
 ```
 
-`install.sh` creates the system user `nothings` and the data folder `/var/lib/nothings`
-(readable by that user only), copies the binary to `/usr/local/bin`, and installs the service
-with a strict sandbox: no home folders, a read-only system, no devices, no new privileges.
-`nothingsctl` runs `nothings` as that user on that folder.
+**Check that it works:** after a minute, `sudo nothingsctl status` should show peers and a
+growing height.
 
-```
+What `install.sh` does, and nothing else:
+
+- creates the system user `nothings` (it cannot log in) and the data folder
+  `/var/lib/nothings`, readable by that user only;
+- copies the node to `/usr/local/bin/nothings`;
+- adds `nothingsctl`, which runs `nothings` as that user on that folder;
+- installs the service with a strict sandbox: no access to home folders, a read-only system,
+  no devices, no new privileges.
+
+Everyday commands:
+
+```sh
 sudo nothingsctl status              # height, peers, mining, balance
 sudo nothingsctl peers
 sudo nothingsctl history
@@ -40,19 +55,19 @@ sudo systemctl stop nothings         # stops cleanly (TERM), saves its state
 
 Options of the node, such as mining, go in `/etc/default/nothings`:
 
-```
-NOTHINGS_ARGS="--mine --threads 4"
+```sh
+NOTHINGS_ARGS="--mine --threads 4"   # mine with 4 processor threads
 ```
 
-then `sudo systemctl restart nothings`. `nothings help node` lists the options.
+then `sudo systemctl restart nothings`. `nothings help node` lists every option.
 
-The wallet phrase sits in `/var/lib/nothings/wallet.phrase` without a password; anyone with
-root on the server can spend from it. Keep only what you need on a server wallet, and keep the
-24 words on paper, not on the server.
+**Keep the wallet safe.** The 24 words are stored in `/var/lib/nothings/wallet.phrase`
+without a password: anyone with root on the server can spend from it. Keep only what you need
+on a server wallet, and keep the 24 words on paper, not on the server.
 
 ## Without systemd, or for a quick try
 
-```
+```sh
 ./nothings wallet new
 ./nothings node                            # accepts peers on port 9000; Ctrl-C stops it
 ./nothings status                          # from a second terminal
@@ -64,7 +79,7 @@ The data folder is `~/.nothings` unless `--dir` or `NOTHINGS_DIR` says otherwise
 
 From any machine with Rust, Windows included (no C compiler is needed):
 
-```
+```sh
 rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 cargo build --release --no-default-features --bin nothings --target x86_64-unknown-linux-musl
 cargo build --release --no-default-features --bin nothings --target aarch64-unknown-linux-musl
@@ -75,21 +90,22 @@ cargo build --release --no-default-features --bin nothings --target aarch64-unkn
 
 On the server itself, a native build (needed for GPU mining, see below):
 
-```
+```sh
 cargo build --release --no-default-features --bin nothings
 ```
 
 ## Peers and the firewall
 
-A node accepts peers on TCP port 9000 by default (`--listen` picks another address,
-`--no-listen` turns it off), keeps 8 ordinary outbound connections and 2 that carry nonblocks
-only, and accepts up to 115 inbound: the same shape as Bitcoin Core. Open the port in the
-firewall (`sudo ufw allow 9000/tcp`) and, at a cloud provider, in its security group too.
+The node connects out to 10 other nodes by itself (8 ordinary connections and 2 that carry
+only nonblocks) and accepts up to 115 incoming connections on TCP port 9000, the same shape as
+Bitcoin Core. `--listen` picks another address or port; `--no-listen` stops it accepting.
 
-The node learns its public address from the peers it dials and announces it by itself, also
-after the address changes; `nothingsctl status` shows it as `reachable`. Behind a home router
-the port has to be forwarded to the machine in the router's settings; without that the node
-still works fully but takes no inbound peers.
+- **Firewall:** `sudo ufw allow 9000/tcp`, and at a cloud provider open the port in its
+  security group (firewall rules of the provider) too.
+- **Public address:** the node learns it from the nodes it connects to and announces it by
+  itself, also after it changes. `nothingsctl status` shows it as `reachable`.
+- **Behind a home router:** forward port 9000 to the machine in the router's settings. Without
+  that the node still works fully; it just takes no incoming connections.
 
 ## Mining on a graphics card
 
@@ -108,7 +124,7 @@ cannot load the OpenCL library; build the node on the server itself.
 
 2. **Build** (Rust from <https://rustup.rs>, plus `sudo apt install build-essential ocl-icd-opencl-dev`):
 
-   ```
+   ```sh
    git clone https://github.com/ailewang/nothings-chain-node-rust
    cd nothings-chain-node-rust
    cargo build --release --no-default-features --bin nothings

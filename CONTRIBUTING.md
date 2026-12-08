@@ -18,7 +18,7 @@ Thank you for helping. The rules are few and strict, because this code decides w
 
 ## Checks
 
-Every pull request must pass:
+Every pull request must pass these checks (CI runs them on Linux and Windows):
 
 ```
 cargo fmt --check
@@ -36,6 +36,7 @@ FUZZ_ITERS=1500000 cargo test --release --test fuzz
 ## Style
 
 Write comments that say why, in plain English. Name things by what they are on this chain
-(a block is a *nonblock*). Keep commits focused, with a message that says what changes and why.
+(a block is a *nonblock*). Documents are read by people who are not developers: explain a
+term before using it. Keep commits focused, with a message that says what changes and why.
 
 By contributing you agree that your work is published under the [MIT License](LICENSE).
