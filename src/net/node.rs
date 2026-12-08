@@ -227,6 +227,8 @@ struct Peer {
     queue: mpsc::Sender<Vec<u8>>,
     queued_bytes: AtomicUsize,
     ready: AtomicBool,
+    /// The best height the peer is known to have: from its version message, then from the
+    /// headers it shows us, its `getheaders` requests and the nonblocks it fetches from us.
     height: AtomicU64,
     nonce: AtomicU64,
     /// The other end's static key from the handshake (its identity, unauthenticated unless pinned).
@@ -1591,8 +1593,8 @@ fn handle(shared: &Arc<Shared>, peer: &Arc<Peer>, s: &mut Session, msg: Message,
                         if bodies >= MAX_SERVE_PER_GETDATA {
                             continue;
                         }
-                        let servable = matches!(shared.reader.entry(&it.hash), Ok(Some(e)) if !e.invalid);
-                        match servable.then(|| shared.reader.nonblock(&it.hash)) {
+                        let entry = shared.reader.entry(&it.hash).ok().flatten().filter(|e| !e.invalid);
+                        match entry.as_ref().map(|_| shared.reader.nonblock(&it.hash)) {
                             Some(Ok(Some(nb))) => {
                                 // What we send back is budgeted by its size: a peer cannot turn a
                                 // tiny request into unlimited bandwidth. Over budget: stop here.
@@ -1602,6 +1604,10 @@ fn handle(shared: &Arc<Shared>, peer: &Arc<Peer>, s: &mut Session, msg: Message,
                                 }
                                 bodies += 1;
                                 peer.send(shared.magic, &Message::Nonblock((*nb).clone()));
+                                // A peer that syncs from us says nothing else about its progress.
+                                if let Some(e) = &entry {
+                                    peer.height.fetch_max(e.height, Ordering::Relaxed);
+                                }
                             }
                             _ => missing.push(it),
                         }
@@ -1628,6 +1634,11 @@ fn handle(shared: &Arc<Shared>, peer: &Arc<Peer>, s: &mut Session, msg: Message,
                     from = e.height;
                     break;
                 }
+            }
+            // A locator starts at the asker's own tip: when that is on our chain, it tells us how
+            // far the peer has come (the height of the version message is only where it began).
+            if locator.first().is_some_and(|h| shared.reader.hash_at(from).ok().flatten() == Some(*h)) {
+                peer.height.fetch_max(from, Ordering::Relaxed);
             }
             let mut headers = Vec::new();
             let mut height = from + 1;
@@ -1674,6 +1685,8 @@ fn handle(shared: &Arc<Shared>, peer: &Arc<Peer>, s: &mut Session, msg: Message,
                 match chain.chain().check_headers(&hs, &mut s.seen_headers, now) {
                     Ok(entries) => {
                         let (last, tip) = *entries.last().expect("headers are not empty");
+                        // The peer has this chain: its height is at least the last header's.
+                        peer.height.fetch_max(tip.height, Ordering::Relaxed);
                         if tip.work >= chain.chain().anti_dos_work() {
                             // The bodies along this chain may be stored, however weak each is alone.
                             let mut path = Vec::new();

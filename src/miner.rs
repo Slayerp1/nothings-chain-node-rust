@@ -94,10 +94,7 @@ fn gpu_worker(node: Arc<Node>, lock: Hash256, tag: Vec<u8>, clock: Clock, stop: 
                 Ok(Some(nonce)) => {
                     if check.check(nonce) {
                         nb.header.nonce = nonce;
-                        match node.submit_nonblock(&nb) {
-                            Ok(Outcome::Extended | Outcome::Reorg { .. }) => stats.found.fetch_add(1, Ordering::Relaxed),
-                            _ => stats.stale.fetch_add(1, Ordering::Relaxed),
-                        };
+                        submit(&node, &nb, &stats, &job);
                     } else {
                         eprintln!("GPU     : reported nonce {nonce} failed the CPU check, ignored");
                     }
@@ -116,6 +113,28 @@ fn gpu_worker(node: Arc<Node>, lock: Hash256, tag: Vec<u8>, clock: Clock, stop: 
             }
         }
         extra += 1; // nonce space used up, a found block, or a new tip: fresh coinbase either way
+    }
+}
+
+/// Hand a solved nonblock to the node and count the outcome.
+///
+/// A solution whose parent is no longer the tip is dropped without counting: the chain moved
+/// on while it was being found, most often because another thread of this miner had just won
+/// (on an easy test network, many threads solve the same height within milliseconds). Only a
+/// nonblock refused while it was still built on the tip counts as stale: another node really
+/// found one first. A win tells every other thread to start on the new tip at once.
+fn submit(node: &Node, nb: &Nonblock, stats: &MinerStats, job: &AtomicU64) {
+    if node.with_chain(|pc| pc.chain().tip_hash()) != nb.header.prev {
+        return;
+    }
+    match node.submit_nonblock(nb) {
+        Ok(Outcome::Extended | Outcome::Reorg { .. }) => {
+            stats.found.fetch_add(1, Ordering::Relaxed);
+            job.fetch_add(1, Ordering::SeqCst);
+        }
+        _ => {
+            stats.stale.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -236,10 +255,7 @@ impl Miner {
                         for _ in 0..CHECK_EVERY {
                             if search.check(nonce) {
                                 nb.header.nonce = nonce;
-                                match node.submit_nonblock(&nb) {
-                                    Ok(Outcome::Extended | Outcome::Reorg { .. }) => stats.found.fetch_add(1, Ordering::Relaxed),
-                                    _ => stats.stale.fetch_add(1, Ordering::Relaxed),
-                                };
+                                submit(&node, &nb, &stats, &job);
                                 break 'search;
                             }
                             nonce = nonce.wrapping_add(1);

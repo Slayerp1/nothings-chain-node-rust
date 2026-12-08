@@ -1578,3 +1578,18 @@ fn a_node_left_with_a_nonblocks_only_peer_makes_it_an_ordinary_one() {
     }
     wait_until("the remaining peer is an ordinary one", 30, || c.outbound_count() == 1 && c.block_relay_peers() == 0);
 }
+
+/// The height shown for a peer follows what it has, not only the height it started from:
+/// a fresh node that syncs from us is shown at our height once it has caught up, and we see
+/// the peer we synced from at its height too.
+#[test]
+fn the_height_shown_for_a_peer_follows_it_as_it_syncs() {
+    let mut gen_chain = memory_chain();
+    let blocks = generate(&mut gen_chain, 12, 0);
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = start(da.path(), &blocks, config());
+    let b = start(db.path(), &[], NodeConfig { listen: None, connect: vec![a.local_addr().unwrap()], ..config() });
+    wait_until("B syncs", 20, || height(&b) == 12);
+    wait_until("A shows B at 12", 10, || a.peers().iter().any(|(_, h, inbound)| *inbound && *h == 12));
+    assert!(b.peers().iter().any(|(_, h, inbound)| !inbound && *h == 12), "B shows A at 12");
+}
