@@ -2,6 +2,16 @@
 
 Thank you for helping. The rules are few and strict, because this code decides who owns coins.
 
+## Where to start
+
+- Run a node on the public test network: `nothings --testnet node --mine`, or
+  `nothings-core --testnet`. Report what breaks or confuses you in an issue.
+- Issues marked `good first issue` are small and self-contained; `help wanted` ones are larger.
+- Review is as welcome as code, above all of the signatures (`src/keys.rs`), the consensus rules
+  (`src/chain.rs`, `src/tx.rs`, `src/policy.rs`) and the network code (`src/net/`).
+- Keep a node online and add it to the seeds: [contrib/seeds](contrib/seeds/README.md).
+- How the main network will start: [FAIR-LAUNCH.md](FAIR-LAUNCH.md).
+
 ## Before you start
 
 - Open an issue to discuss anything larger than a small fix, and every change to consensus

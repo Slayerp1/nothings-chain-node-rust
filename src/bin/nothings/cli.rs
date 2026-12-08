@@ -146,7 +146,7 @@ coins first, twenty pieces per transaction. Use it to load a test network.
 
 fn help_main() -> String {
     let mut s = banner(None);
-    s.push_str(&format!("\n{}\n  nothings [--regtest] [--dir DIR] <command> [options]\n\n", bold("Usage")));
+    s.push_str(&format!("\n{}\n  nothings [--testnet | --regtest] [--dir DIR] <command> [options]\n\n", bold("Usage")));
     s.push_str(&section(
         "Node",
         &[
@@ -173,12 +173,13 @@ fn help_main() -> String {
             ("send ADDRESS AMOUNT", "Pay someone; shows the fee and asks first"),
         ],
     ));
-    s.push_str(&section("Test network", &[("flood COUNT ADDRESS...", "Send many small payments at once (--regtest only)")]));
+    s.push_str(&section("Test networks", &[("flood COUNT ADDRESS...", "Send many small payments at once (--regtest only)")]));
     s.push_str(&section("Other", &[("version", "Version, protocol and signature scheme"), ("help [COMMAND]", "This text, or the options of one command")]));
     s.push_str(&section(
         "Options for every command",
         &[
-            ("--regtest", "Use the throwaway test network (or NOTHINGS_REGTEST=1)"),
+            ("--testnet", "Use the public test network: coins have no value (or NOTHINGS_TESTNET=1)"),
+            ("--regtest", "Use a private test network on this computer (or NOTHINGS_REGTEST=1)"),
             ("--dir DIR", "Data folder (or set NOTHINGS_DIR)"),
             ("--no-color", "Plain text (also NO_COLOR=1)"),
             ("-h, --help", "Help"),
@@ -201,13 +202,16 @@ fn help_node() -> String {
             ("--mine", "Mine to this wallet's first address"),
             ("--gpu", "Mine on the graphics card (OpenCL); CPU threads default to 0"),
             ("--threads N", "CPU mining threads (default: all cores but two)"),
-            ("--listen IP:PORT", "Accept peers here (default 0.0.0.0:9000; test network 19000)"),
+            ("--listen IP:PORT", "Accept peers here (default 0.0.0.0:9000; testnet 19100, regtest 19000)"),
             ("--no-listen", "Accept no peers, only dial out"),
-            ("--connect IP:PORT", "Connect to this peer; repeat for more"),
+            ("--connect IP:PORT", "Connect to this peer and skip the built-in seeds; repeat for more"),
             ("--control-port P", "Fixed local port for the commands (default: any free one)"),
         ],
     ));
-    s.push_str(&section("Examples", &[("nothings node --mine", ""), ("nothings node --listen 0.0.0.0:9100", ""), ("nothings --regtest node --mine --threads 2", "")]));
+    s.push_str(&section(
+        "Examples",
+        &[("nothings node --mine", ""), ("nothings --testnet node --mine", ""), ("nothings node --listen 0.0.0.0:9200", ""), ("nothings --regtest node --mine --threads 2", "")],
+    ));
     s.push_str("The commands reach the node through 127.0.0.1 only. Their key is written to\n`control.cookie` in the network folder, readable by you only, and deleted on exit.\n");
     s
 }

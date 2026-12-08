@@ -436,7 +436,7 @@ fn history(ctx: &Ctx, limit: usize) -> String {
 
 /// The answer lines of a command, or why there is none.
 pub fn call(dir: &Path, net: &Net, fields: &[&str]) -> Result<Vec<String>, String> {
-    let not_running = || format!("no node is running on {} ({}); start one with `nothings{} node`", dir.display(), net.name, if net.name == "regtest" { " --regtest" } else { "" });
+    let not_running = || format!("no node is running on {} ({}); start one with `nothings{} node`", dir.display(), net.name, crate::net_flag(net));
     let cookie = std::fs::read_to_string(cookie_path(dir, net)).map_err(|_| not_running())?;
     let mut lines = cookie.lines();
     let port: u16 = lines.next().and_then(|p| p.trim().parse().ok()).ok_or("the control cookie is damaged; restart the node")?;

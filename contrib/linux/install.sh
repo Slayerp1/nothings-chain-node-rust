@@ -43,10 +43,12 @@ install -m 0755 "$BIN" /usr/local/bin/nothings
 cat > /usr/local/bin/nothingsctl <<'WRAP'
 #!/bin/sh
 # `nothings` as the service user, on the service's data folder: nothingsctl status, send, ...
+# NOTHINGS_TESTNET=1 in /etc/default/nothings puts the service and this command on the test network.
+T=$(sed -n 's/^NOTHINGS_TESTNET=//p' /etc/default/nothings 2>/dev/null | tr -d '"' | tail -n 1)
 if [ "$(id -un)" = nothings ]; then
-    exec env NOTHINGS_DIR=/var/lib/nothings /usr/local/bin/nothings "$@"
+    exec env NOTHINGS_DIR=/var/lib/nothings NOTHINGS_TESTNET="$T" /usr/local/bin/nothings "$@"
 fi
-exec sudo -u nothings env NOTHINGS_DIR=/var/lib/nothings /usr/local/bin/nothings "$@"
+exec sudo -u nothings env NOTHINGS_DIR=/var/lib/nothings NOTHINGS_TESTNET="$T" /usr/local/bin/nothings "$@"
 WRAP
 chmod 0755 /usr/local/bin/nothingsctl
 

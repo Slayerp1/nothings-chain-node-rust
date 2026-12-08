@@ -16,7 +16,9 @@ audited**. This page says what is finished, what is left before launch, and how 
 | 6 | Wallet, miner (processor and graphics card), terminal commands, desktop app | done; **no public API yet** for mining pools and block explorers |
 | 7 | Hardening | **in progress**, see below |
 | 8 | Independent security review | not started |
-| 9 | Launch: final genesis, frozen parameters, signed release files | not started (0.2.0 is published, unsigned, before launch) |
+| 8a | Public test network (`--testnet`): its own genesis, port 19100, `Ntst` addresses, difficulty a processor can mine | done; **needs volunteers** to run nodes |
+| 8b | Seed addresses from `contrib/seeds/*.txt`, added by pull request | done; the lists are **empty** until volunteers add nodes |
+| 9 | Launch: final genesis, frozen parameters, signed release files | not started (0.2.0 is published, unsigned, before launch); the rules are in [FAIR-LAUNCH.md](../FAIR-LAUNCH.md) |
 
 The rule for every stage: no rule of the chain is merged without a test that fails without it.
 
@@ -52,8 +54,17 @@ Open:
 
 ## Before launch
 
-- At least one long-running seed node, with its address built into the software.
-- The final genesis. The current one (difficulty about 35, time 1796723274) is provisional.
+How the main network starts is written down in [FAIR-LAUNCH.md](../FAIR-LAUNCH.md): no premine,
+the date announced at least four weeks ahead, everyone (the maintainer included) mining from the
+same moment. Before a date is set:
+
+- The public test network runs for weeks with several independent nodes in different places,
+  through difficulty changes, splits and restarts.
+- Several seed nodes run by different people, listed in
+  [contrib/seeds](../contrib/seeds/README.md).
+- The final genesis, mined on the launch day with
+  `mine-genesis --message "<headline of the day>"`. The current one (difficulty about 35, time
+  1796723274) is provisional.
 - A test between machines in different places over the internet. So far:
   - a five-node network in Docker on one computer (sync, relay, payments, a split and its
     reorganisation, restarts; 2026-12-07), see [TESTNET.md](../contrib/docker/TESTNET.md);
@@ -73,6 +84,8 @@ Open:
 
 - The `nothings` terminal program has no contracts yet (shared addresses, savings, swaps)
   beyond `wallet key`; Nothings Core and the library have them.
+- Pruning (deleting old nonblock files) is in the library but has no option in `nothings` or
+  Nothings Core yet.
 - No checkpoints, assumed-valid nonblock or minimum chain work are set: they are taken from the
   real chain at launch (see [DESIGN.md](DESIGN.md), section 3c).
 - Payment channels are possible with the policy parts but not built.
@@ -107,7 +120,8 @@ nothings stop                        # stop the node cleanly
 nothings-core                        # the desktop app
 ```
 
-Add `--regtest` for the private test network and `--dir PATH` to choose the data folder.
+Add `--testnet` for the public test network (port 19100), `--regtest` for a private one on this
+computer (port 19000), and `--dir PATH` to choose the data folder.
 
 | System | Data folder of `nothings` | Data folder of Nothings Core |
 |---|---|---|
@@ -117,5 +131,6 @@ Add `--regtest` for the private test network and `--dir PATH` to choose the data
 
 On a server, run `nothings node` under a service manager: it stops cleanly on a TERM signal.
 
-`mine-genesis` mines the genesis nonblock of the main network (on a graphics card if there is
-one).
+`mine-genesis` mines a genesis nonblock (on a graphics card if there is one): the main
+network's by default, the test network's with `--testnet`; `--message TEXT` sets the text
+written into it.

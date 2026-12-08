@@ -379,7 +379,7 @@ impl App {
     fn spend_form(&mut self, ui: &mut egui::Ui, core: &Core, c: &contracts::ContractRow) {
         let p = pal(ui);
         let ru = self.ru();
-        let hint = if self.regtest { "Nreg…" } else { "Noth…" };
+        let hint = super::address_hint(self.net);
         let Some(sp) = self.con.spend.as_mut() else { return };
         let mut go = None;
         kit::pad(ui, |ui| {

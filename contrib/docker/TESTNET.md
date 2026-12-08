@@ -27,7 +27,7 @@ Needs Docker Desktop (with the WSL 2 engine) and the Rust target
 .\testnet.ps1 reset                 # stop and delete all five chains and wallets
 ```
 
-Mined coins can be spent after 100 nonblocks; on the test network that takes a minute or two.
+Mined coins can be spent after 100 nonblocks; on regtest that takes a minute or two.
 
 ## Things worth trying
 

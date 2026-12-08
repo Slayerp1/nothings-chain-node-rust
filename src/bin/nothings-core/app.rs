@@ -9,6 +9,7 @@ mod contracts_view;
 use crate::engine::{self, Config, Core, Lang, LogKind, Mode, Theme, ZOOMS, coins, rate_text, time_text};
 use crate::kit::{self, Pal, Tone, caps, col, mono, mono_strong, pal};
 use eframe::egui::{self, Align, Color32, Layout, RichText};
+use nothings_chain::network::Network;
 use nothings_chain::wallet::Wallet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -71,7 +72,7 @@ pub struct App {
     fixed_dir: bool,
     /// Outcome of the last folder change: (is_error, text).
     dir_note: Option<(bool, String)>,
-    regtest: bool,
+    net: Network,
     cfg: Config,
     core: Option<Core>,
     pending: Arc<Mutex<Option<Result<Core, String>>>>,
@@ -102,7 +103,7 @@ const NARROW: f32 = 760.0;
 const PHONE: f32 = 560.0;
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, dir: PathBuf, fixed_dir: bool, regtest: bool) -> App {
+    pub fn new(cc: &eframe::CreationContext<'_>, dir: PathBuf, fixed_dir: bool, net: Network) -> App {
         let cfg = Config::load(&dir);
         kit::install_fonts(&cc.egui_ctx);
 
@@ -123,7 +124,7 @@ impl App {
             dir,
             fixed_dir,
             dir_note: None,
-            regtest,
+            net,
             cfg,
             core: None,
             pending: Arc::new(Mutex::new(None)),
@@ -156,13 +157,13 @@ impl App {
     /// Open the chain and start the node on a worker thread (opening can take a while).
     fn launch(&mut self, ctx: &egui::Context) {
         self.screen = Screen::Starting;
-        let (dir, regtest, cfg, slot, ctx) = (self.dir.clone(), self.regtest, self.cfg.clone(), self.pending.clone(), ctx.clone());
+        let (dir, net, cfg, slot, ctx) = (self.dir.clone(), self.net, self.cfg.clone(), self.pending.clone(), ctx.clone());
         std::thread::spawn(move || {
             let repaint = {
                 let ctx = ctx.clone();
                 move || ctx.request_repaint()
             };
-            let r = Core::start(&dir, regtest, &cfg, repaint);
+            let r = Core::start(&dir, net, &cfg, repaint);
             *slot.lock().unwrap() = Some(r);
             ctx.request_repaint();
         });
@@ -351,7 +352,7 @@ impl App {
         ui.vertical_centered(|ui| {
             ui.set_max_width(ui.available_width().min(640.0));
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                if self.regtest {
+                if self.net.is_test() {
                     kit::tag(ui, self.t("test network: coins have no value", "тестовая сеть: монеты ничего не стоят"), p.orange);
                     ui.add_space(6.0);
                 }
@@ -391,7 +392,7 @@ impl App {
                             })
                         });
                         if fresh {
-                            match engine::set_aside_chain(&self.dir, self.regtest) {
+                            match engine::set_aside_chain(&self.dir, self.net) {
                                 Ok(()) => self.launch(ctx),
                                 Err(err) => self.screen = Screen::Failed(err),
                             }
@@ -734,8 +735,8 @@ impl App {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if self.regtest {
-                        kit::tag(ui, "regtest", p.orange);
+                    if self.net.is_test() {
+                        kit::tag(ui, self.net.name(), p.orange);
                     }
                 });
             });
@@ -1556,7 +1557,7 @@ impl App {
         let reviewing = self.send.quote.is_some();
         let labels = (self.t("To", "Кому"), self.t("Amount, NTH", "Сумма, NTH"), self.t("Note (optional, public)", "Заметка (необязательно, публична)"));
         let rate = format!("{} {} NTH/kB", self.t("fee rate", "комиссия"), coins(s.fee_rate));
-        let hint = if self.regtest { "Nreg…" } else { "Noth…" };
+        let hint = address_hint(self.net);
         let mut action: Option<bool> = None; // Some(true) = review or confirm, Some(false) = cancel
         let texts =
             (self.t("Review payment", "Проверить платёж"), self.t("Confirm and send", "Подтвердить и отправить"), self.t("Cancel", "Отмена"), self.t("Fee", "Комиссия"), self.t("Total", "Итого"));
@@ -1982,12 +1983,15 @@ impl App {
 
     fn network_panel(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
+        // The texts name the port of the network this window runs on.
+        let port = self.net.default_port().to_string();
         let texts = (
             self.t("Accept incoming connections", "Принимать входящие подключения"),
             self.t(
                 "Other nodes can connect to this computer, which makes the network stronger. Windows asks once whether to allow it. From the internet this works when port 9000 is forwarded to this computer on the router. Takes effect after a restart.",
                 "Другие ноды смогут подключаться к этому компьютеру, это делает сеть устойчивее. Windows один раз спросит разрешение. Из интернета подключиться смогут, если на роутере порт 9000 перенаправлен на этот компьютер. Вступит в силу после перезапуска.",
-            ),
+            )
+            .replace("9000", &port),
             self.t("Saved peers", "Сохранённые пиры"),
             self.t("Retried on every start. Add them on the Peers tab.", "Подключаются при каждом запуске. Добавляются на вкладке «Пиры»."),
         );
@@ -1995,18 +1999,20 @@ impl App {
         let opts = [(false, self.t("Off", "Выкл."), true), (true, self.t("On", "Вкл."), true)];
         let (addr_label, addr_hint) = (
             self.t("Listen address", "Адрес для входящих"),
-            self.t("Empty = every network interface, port 9000. Change it only if that port is taken.", "Пусто = все сетевые интерфейсы, порт 9000. Меняйте, только если этот порт занят."),
+            self.t("Empty = every network interface, port 9000. Change it only if that port is taken.", "Пусто = все сетевые интерфейсы, порт 9000. Меняйте, только если этот порт занят.")
+                .replace("9000", &port),
         );
+        let listen_hint = format!("0.0.0.0:{port}");
         kit::panel(
             ui,
             Some(self.t("Network", "Сеть")),
             |_| {},
             |ui| {
                 kit::pad(ui, |ui| {
-                    Self::setting(ui, texts.0, texts.1, |ui| done |= kit::seg(ui, &mut self.cfg.incoming, &opts));
+                    Self::setting(ui, texts.0, &texts.1, |ui| done |= kit::seg(ui, &mut self.cfg.incoming, &opts));
                     if self.cfg.incoming {
                         kit::hline(ui);
-                        Self::setting(ui, addr_label, addr_hint, |ui| done |= kit::field(ui, &mut self.cfg.listen, 200.0, "0.0.0.0:9000").lost_focus());
+                        Self::setting(ui, addr_label, &addr_hint, |ui| done |= kit::field(ui, &mut self.cfg.listen, 200.0, &listen_hint).lost_focus());
                     }
                     kit::hline(ui);
                     let count = self.cfg.connect.len().to_string();
@@ -2141,5 +2147,14 @@ fn format_difficulty(d: f64) -> String {
         format!("{d:.2}")
     } else {
         format!("{d:.2e}")
+    }
+}
+
+/// What an address on `net` starts with, as a placeholder in address fields.
+pub(crate) fn address_hint(net: Network) -> &'static str {
+    match net {
+        Network::Mainnet => "Noth…",
+        Network::Testnet => "Ntst…",
+        Network::Regtest => "Nreg…",
     }
 }

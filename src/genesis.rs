@@ -29,6 +29,17 @@ pub fn regtest(params: &Params) -> Nonblock {
 /// 3: ML-DSA-87 + SLH-DSA transactions (was 1_700_000_000 with Ed25519 + ML-DSA-44).
 pub const REGTEST_TIME: u64 = 1_700_000_003;
 
+/// The public test network's genesis (mined once with `mine-genesis --testnet`).
+pub fn testnet() -> Nonblock {
+    build(&Params::testnet(), TESTNET_TIME, TESTNET_MESSAGE, TESTNET_NONCE)
+}
+
+pub const TESTNET_MESSAGE: &[u8] = b"Nothings testnet: two quantum-safe signatures on every payment";
+pub const TESTNET_TIME: u64 = 1_796_743_881;
+pub const TESTNET_NONCE: u32 = 1_327_011_460;
+/// Nonblock hash in the conventional reversed (big-endian) display order.
+pub const TESTNET_HASH_HEX: &str = "0000000004cd82395ce45e5b5276395691fee4cf28fcf95f00743f2221e7ad65";
+
 /// Frozen mainnet genesis (see `GENESIS` constants below, filled by mining).
 pub fn mainnet() -> Nonblock {
     build(&Params::mainnet(), MAINNET_TIME, MAINNET_MESSAGE, MAINNET_NONCE)
@@ -56,5 +67,13 @@ mod tests {
         let chain = Chain::new(Params::mainnet(), &g, MAINNET_TIME + 1).unwrap();
         assert_eq!(chain.height(), 0);
         assert_eq!(chain.utxo_count(), 0); // genesis output is unspendable
+    }
+
+    #[test]
+    fn testnet_genesis_is_frozen_and_valid() {
+        let g = testnet();
+        assert_eq!(display_hash(&g), TESTNET_HASH_HEX);
+        assert!(g.header.pow_valid());
+        assert_eq!(Chain::new(Params::testnet(), &g, TESTNET_TIME + 1).unwrap().height(), 0);
     }
 }

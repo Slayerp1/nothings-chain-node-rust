@@ -40,6 +40,25 @@ parts instead of a programming language. Fewer moving parts means fewer ways to 
 
 A block on this chain is called a **nonblock**. It plays the same role as a block in Bitcoin.
 
+## Compared with Bitcoin
+
+| | Bitcoin | Nothings |
+|---|---|---|
+| Signatures | one per input (ECDSA or Schnorr), broken by a large quantum computer | two per input, ML-DSA-87 **and** SLH-DSA-SHA2-256s, both quantum-safe, both must be valid |
+| Size of one spent input | about 0.1 KB | about 37 KB (keys and signatures) |
+| Spending rules | Script, a small programming language | fixed parts: keys, *m* of *n*, hash lock, time locks |
+| Supply | 21,000,000 coins, halving every 210,000 blocks | 21,443,252 coins, halving every 200,000 nonblocks |
+| First reward | 50 coins | 53.60813009 coins |
+| Time between blocks | 10 minutes, difficulty every 2016 blocks | the same |
+| Proof of work | SHA-256d | the same |
+| Block size limit | about 4 MB (weight) | 8 MB |
+| Starting difficulty | 1 | about 35, so the first difficulty period cannot be rushed through in an hour |
+| Known flaws (duplicate Merkle leaf, time warp, off-by-one retarget) | kept for compatibility | fixed |
+| What a signature covers | no chain identity; spent amounts only with Taproot | the chain, the input, every spent amount and lock, always |
+| Connections between nodes | encryption optional (BIP 324), classical only | always encrypted, classical and quantum-safe together |
+
+The full list, with reasons, is in the [whitepaper](docs/WHITEPAPER.md), section 13.
+
 ## The programs
 
 | Program | For whom |
@@ -118,8 +137,10 @@ nothings help            # every command
 The node accepts connections from other nodes on port 9000. Open that port in your firewall
 or router if you want others to reach you; the node also works without it.
 
-To experiment without touching the real network, add `--regtest`: it starts a private test
-network where nonblocks come every few seconds and coins are worthless.
+To try it with other people, add `--testnet`: the public test network, where coins are
+worthless and a processor is enough to mine (`nothings --testnet node --mine`, or
+`nothings-core --testnet`). To experiment alone, add `--regtest`: a private network on your
+computer where nonblocks come every few seconds.
 
 **Build it yourself** (needs Rust from <https://rustup.rs>):
 
@@ -128,6 +149,21 @@ cargo build --release
 ```
 
 The programs appear in `target/release`.
+
+## How to help
+
+Nothings is an open project before its launch: no company and no premine; when the main network
+starts, everyone, the maintainer included, starts mining at the same moment. It needs people to
+run test nodes, review the code and pick up open work.
+
+- Run a node on the public test network and report what breaks.
+- Keep a node online and add it to the seed list: [contrib/seeds](contrib/seeds/README.md).
+- Review the signatures, the consensus rules and the network code.
+- Pick an issue marked [`good first issue`](https://github.com/ailewang/nothings-chain-node-rust/labels/good%20first%20issue)
+  or [`help wanted`](https://github.com/ailewang/nothings-chain-node-rust/labels/help%20wanted).
+
+How the main network will start, and what has to happen first: [FAIR-LAUNCH.md](FAIR-LAUNCH.md).
+How to contribute: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Documents
 
@@ -138,6 +174,7 @@ The programs appear in `target/release`.
 | [Messages in payments](docs/MEMO.md) | Attaching text or a small picture to a payment |
 | [Status](docs/ROADMAP.md) | What is finished, what is left before launch, how it was tested |
 | [Design](docs/DESIGN.md) | Engineering detail for developers: formats, storage, network, every decision |
+| [Fair launch](FAIR-LAUNCH.md) | How the main network will start, and how to take part now |
 | [Test network in Docker](contrib/docker/TESTNET.md) | Five nodes on one computer, to watch the network at work |
 
 ## Repository layout
@@ -150,6 +187,7 @@ crates/gpu/              graphics card mining (OpenCL)
 tests/                   tests: rules, chain switches, storage, network, fuzzing, load
 contrib/linux/           systemd service and installer for servers
 contrib/docker/          five-node test network
+contrib/seeds/           seed node addresses built into the programs
 contrib/release/         script that builds the release files
 assets/                  icons and fonts of the desktop app
 docs/                    the documents above

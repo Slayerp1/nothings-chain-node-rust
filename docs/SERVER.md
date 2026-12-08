@@ -59,6 +59,12 @@ Options of the node, such as mining, go in `/etc/default/nothings`:
 NOTHINGS_ARGS="--mine --threads 4"   # mine with 4 processor threads
 ```
 
+**A node for the public test network** (coins have no value; this is what the project needs
+before launch): put `NOTHINGS_TESTNET=1` in `/etc/default/nothings` *before* `nothingsctl wallet
+new`, open port 19100 instead of 9000 (`sudo ufw allow 19100/tcp`), and restart the service.
+`nothingsctl` follows the same setting. If the node stays online, add it to the seed list:
+[contrib/seeds](../contrib/seeds/README.md).
+
 then `sudo systemctl restart nothings`. `nothings help node` lists every option.
 
 **Keep the wallet safe.** The 24 words are stored in `/var/lib/nothings/wallet.phrase`

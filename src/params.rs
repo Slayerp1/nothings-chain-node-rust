@@ -105,6 +105,22 @@ impl Params {
         }
     }
 
+    /// The public test network: the main network's rules, with worthless coins of its own,
+    /// difficulty starting at 1 (a processor can mine it), two-minute nonblocks and a
+    /// retarget every 144 of them, so the difficulty follows volunteers coming and going
+    /// within hours instead of weeks.
+    pub fn testnet() -> Self {
+        Self {
+            chain_id: 0x4e54_0002,
+            magic: [0xfb, 0x4e, 0x54, 0x54],
+            address_version: [0x07, 0x98, 0xe8, 0x1c], // "Ntst..."
+            genesis_bits: 0x1d00_ffff,
+            target_spacing_secs: 120,
+            retarget_interval: 144,
+            ..Self::mainnet()
+        }
+    }
+
     /// Tiny, instantly-mineable parameters for tests.
     pub fn regtest() -> Self {
         Self {

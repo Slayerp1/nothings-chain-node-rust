@@ -1,9 +1,12 @@
-//! Mines the mainnet genesis nonblock on an OpenCL GPU if there is one, else on all CPU cores.
-//! Usage: cargo run --release --bin mine-genesis [unix_time]
+//! Mines a genesis nonblock on an OpenCL GPU if there is one, else on all CPU cores.
+//! Usage: cargo run --release --bin mine-genesis -- [--testnet] [--message TEXT] [unix_time]
+//!
+//! On launch day the message is a headline of that day (as Bitcoin's genesis quotes The Times
+//! of 3 January 2009): proof that nothing was mined before it.
 
 #![forbid(unsafe_code)]
 
-use nothings_chain::genesis::{MAINNET_MESSAGE, build};
+use nothings_chain::genesis::{MAINNET_MESSAGE, TESTNET_MESSAGE, build};
 use nothings_chain::gpu;
 use nothings_chain::nonblock::Nonblock;
 use nothings_chain::params::Params;
@@ -18,15 +21,28 @@ fn report(b: &Nonblock, start: Instant) {
 }
 
 fn main() {
-    let params = Params::mainnet();
-    let mut time = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs());
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let testnet = args.iter().position(|a| a == "--testnet").map(|i| args.remove(i)).is_some();
+    let message: Vec<u8> = match args.iter().position(|a| a == "--message") {
+        Some(i) if i + 1 < args.len() => {
+            let m = args.remove(i + 1).into_bytes();
+            args.remove(i);
+            m
+        }
+        Some(_) => panic!("--message needs a text"),
+        None => (if testnet { TESTNET_MESSAGE } else { MAINNET_MESSAGE }).to_vec(),
+    };
+    let params = if testnet { Params::testnet() } else { Params::mainnet() };
+    println!("message = {:?}", String::from_utf8_lossy(&message));
+    let message = Arc::new(message);
+    let mut time = args.first().and_then(|s| s.parse().ok()).unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs());
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) as u32;
     match gpu::Gpu::new() {
         Ok(g) => {
             eprintln!("mining on {}", g.name);
             let start = Instant::now();
             loop {
-                let mut b = build(&params, time, MAINNET_MESSAGE, 0);
+                let mut b = build(&params, time, &message, 0);
                 let prepared = gpu::prepare(&b.header).expect("genesis bits decode");
                 for batch in 0..(1u64 << 32) / gpu::BATCH {
                     if let Some(nonce) = g.search(&prepared, (batch * gpu::BATCH) as u32).expect("GPU search") {
@@ -48,9 +64,9 @@ fn main() {
         let start = Instant::now();
         let handles: Vec<_> = (0..threads)
             .map(|t| {
-                let (found, result, hashes, params) = (found.clone(), result.clone(), hashes.clone(), params.clone());
+                let (found, result, hashes, params, message) = (found.clone(), result.clone(), hashes.clone(), params.clone(), message.clone());
                 std::thread::spawn(move || {
-                    let mut b = build(&params, time, MAINNET_MESSAGE, 0);
+                    let mut b = build(&params, time, &message, 0);
                     let mut nonce = t;
                     let mut n = 0u64;
                     loop {
@@ -79,7 +95,7 @@ fn main() {
             h.join().unwrap();
         }
         if let Some(nonce) = *result.lock().unwrap() {
-            report(&build(&params, time, MAINNET_MESSAGE, nonce), start);
+            report(&build(&params, time, &message, nonce), start);
             eprintln!("~{} Mhash", hashes.load(Ordering::Relaxed) / 1_000_000);
             return;
         }

@@ -67,12 +67,12 @@ A payment (a **transaction**) takes existing outputs and creates new ones. Each 
 amount and a lock. The lock is a fingerprint (SHA-256 hash) of what is needed to spend it:
 
 ```
-lock = SHA-256("nothings/lock/v2" || ed25519_public_key || mldsa44_public_key)   one owner
-lock = SHA-256("nothings/policy/lock/v1" || root of the policy tree)               rules, see section 4
+lock = SHA-256("nothings/lock/v3" || ml_dsa_87_public_key || slh_dsa_public_key)   one owner
+lock = SHA-256("nothings/policy/lock/v1" || root of the policy tree)              rules, see section 4
 ```
 
 An address is the lock written in Base58Check. Main network addresses start with `Noth`,
-test network addresses with `Nreg`.
+public test network addresses with `Ntst`, private test network (regtest) addresses with `Nreg`.
 
 What a signature covers:
 
@@ -220,6 +220,14 @@ itself, so no one can make it accept invalid coins.
   node whose address changes stays reachable; its owner only needs to forward the port on the
   router.
 
+**Three networks.** The main network (port 9000), a public test network for anyone to join
+(`--testnet`, port 19100, worthless coins, difficulty low enough for a processor) and a
+private one for experiments on a single computer (`--regtest`, port 19000). They have
+different geneses, message prefixes and address prefixes (`Noth`, `Ntst`, `Nreg`), so they
+cannot mix. A new node finds its first peers from addresses built into the program
+(`contrib/seeds`), which volunteers add by pull request; after that it learns addresses from
+its peers. A seed is only a first contact: the node still checks every rule itself.
+
 **Defences** against hostile peers: size limits checked before any data is stored, penalty
 scores and 24-hour bans, per-peer limits on messages and bandwidth, connection limits, and an
 address book built to make it expensive to surround a node with an attacker's peers (an
@@ -241,8 +249,8 @@ nonblocks follow it.
 Nonblocks are kept in append-only files on disk; the index, the list of unspent outputs, an
 index by address and the current tip are kept in a database and updated in one step, so a
 crash or power loss never leaves a half-written state. Memory use does not grow with the size
-of nonblocks, old files can be deleted (**pruning**), and the database can be rebuilt from the
-files.
+of nonblocks, old files can be deleted (**pruning**; built into the storage, not yet an option in the
+programs), and the database can be rebuilt from the files.
 
 ## 11. Wallet and apps
 

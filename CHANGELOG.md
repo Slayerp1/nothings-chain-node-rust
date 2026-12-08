@@ -1,5 +1,17 @@
 # Changes
 
+## Unreleased
+
+- A public test network: `--testnet` in `nothings` and Nothings Core, addresses `Ntst...`, port
+  19100, difficulty from 1 so a processor can mine, two-minute nonblocks, retarget every 144.
+- Seed addresses built into the programs from `contrib/seeds/<network>.txt`; anyone who keeps a
+  node online can add theirs with a pull request. `--connect` skips them.
+- `mine-genesis --testnet --message TEXT`, for the launch-day genesis.
+- README: a table comparing Nothings with Bitcoin. Documents corrected for the v3 signatures
+  (key lock, address prefixes) and pruning (not yet an option in the programs).
+- [FAIR-LAUNCH.md](FAIR-LAUNCH.md): how the main network will start (no premine, genesis mined in
+  public on an announced day), and how to take part now.
+
 ## 0.2.0 (2026-12-08)
 
 First public version. Pre-launch: the genesis is provisional and the code is unaudited.

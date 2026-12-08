@@ -1,0 +1,4 @@
+# Seed nodes of the main network, built into `nothings` and Nothings Core.
+# One host:port per line (an IP address or a DNS name, port 9000). See README.md here.
+#
+# The main network has not launched yet: this list stays empty until it does.

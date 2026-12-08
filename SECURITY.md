@@ -24,7 +24,7 @@ an advisory once nodes can update, and you are credited unless you prefer not to
 - Reading the wallet phrase or the control channel key from another account or over the network.
 
 Known limits that are not bugs are listed in [docs/WHITEPAPER.md](docs/WHITEPAPER.md)
-(section 11) and [docs/DESIGN.md](docs/DESIGN.md), such as majority hashing power and the
+(section 12) and [docs/DESIGN.md](docs/DESIGN.md), such as majority hashing power and the
 unauthenticated transport.
 
 ## Supported versions

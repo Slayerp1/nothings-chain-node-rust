@@ -19,6 +19,7 @@ pub mod mempool;
 pub mod merkle;
 pub mod miner;
 pub mod net;
+pub mod network;
 pub mod nonblock;
 pub mod params;
 pub mod policy;

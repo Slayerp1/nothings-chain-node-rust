@@ -22,7 +22,8 @@ is a known weakness, we deviate on purpose and say so below.
 | Max nonblock size | 8 MB (room for large post-quantum signatures and on-chain messages) |
 | Transaction memo | up to 64 KiB of raw bytes (text or a small image), signed, consensus cap; relay policy default 32 KiB |
 | Max transaction | 1 000 000 bytes |
-| Addresses | Base58Check, 4-byte version, always `Noth...` (54 chars); regtest `Nreg...` |
+| Addresses | Base58Check, 4-byte version, always `Noth...` (54 chars); testnet `Ntst...`, regtest `Nreg...` |
+| Networks | mainnet (port 9000); public testnet (port 19100: mainnet rules but difficulty from 1, 2-minute nonblocks, retarget every 144); regtest (port 19000, one machine). Built-in seeds from `contrib/seeds/<network>.txt` (`src/network.rs`) |
 | Network magic | 4 bytes, distinct from Bitcoin (chosen at genesis) |
 
 ## 2. Bitcoin-identical vs. deliberate deviations
@@ -112,7 +113,8 @@ Deliberate deviations (fixes, not accidents):
   `sha256("nothings/policy/branch/v1" || encoding)`.
 - **Tree.** Up to 16 branches; node `sha256("nothings/policy/node/v1" || sorted pair)`, an odd
   node is promoted; path at most 4 hashes; lock `sha256("nothings/policy/lock/v1" || root)`.
-  Plain addresses keep their v2 lock, so existing addresses did not change.
+  Plain addresses use the v3 key lock (`nothings/lock/v3`); addresses from before 0.2.0 are
+  different and not valid on this chain.
 - **Policy input** carries the branch, its path, exactly `threshold` signatures as
   `(key index, signature)` in ascending index order, and the secret if and only if the branch has
   a hash lock. Consensus order: the claimed lock must equal the coin's (`WrongLock`), the secret
@@ -534,8 +536,8 @@ Policy, not consensus: all of it can change without a fork.
   The thread count is the idle figure: `block_in_place` can grow it toward the blocking cap (64 by default) under load.
   A real network has latency, slow peers and busier peers than this loopback test.
 - **Connections as in Bitcoin Core** (each with a test in `tests/net.rs`):
-  - *Listening is the default.* `nothings node` accepts peers on 0.0.0.0:9000 (test
-    network 19000) unless `--no-listen`; Nothings Core does the same unless switched off.
+  - *Listening is the default.* `nothings node` accepts peers on 0.0.0.0:9000 (testnet
+    19100, regtest 19000) unless `--no-listen`; Nothings Core does the same unless switched off.
     A network where only a few servers accept connections is easy to cut off.
   - *Nonblocks-only connections.* Besides the 8 ordinary outbound peers a node keeps 2
     outbound connections that carry nonblocks and nothing else (`relay = false` in the

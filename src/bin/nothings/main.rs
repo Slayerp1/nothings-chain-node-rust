@@ -23,6 +23,7 @@ use nothings_chain::hash::Hash256;
 use nothings_chain::mempool::{Mempool, MempoolConfig};
 use nothings_chain::miner::Miner;
 use nothings_chain::net::node::{Node, NodeConfig};
+use nothings_chain::network::Network;
 use nothings_chain::params::Params;
 use nothings_chain::storage::PersistentChain;
 use nothings_chain::wallet::{MAX_ADDRESSES, Wallet};
@@ -61,10 +62,16 @@ fn die(msg: &str) -> ! {
 pub struct Net {
     pub name: &'static str,
     pub params: Params,
+    pub kind: Network,
 }
 
-fn network(regtest: bool) -> Net {
-    if regtest { Net { name: "regtest", params: Params::regtest() } } else { Net { name: "mainnet", params: Params::mainnet() } }
+fn network(kind: Network) -> Net {
+    Net { name: kind.name(), params: kind.params(), kind }
+}
+
+/// The flag to repeat in a suggested command (" --testnet"; nothing on the main network).
+pub fn net_flag(net: &Net) -> String {
+    if net.kind.flag().is_empty() { String::new() } else { format!(" {}", net.kind.flag()) }
 }
 
 /// A folder of its own on Windows and macOS, so the node never shares one with Nothings Core.
@@ -108,8 +115,8 @@ fn private_dir(path: &Path) {
 
 /// Write both public addresses next to the phrase.
 fn write_addresses(dir: &Path, w: &Wallet) {
-    for regtest in [false, true] {
-        let n = network(regtest);
+    for kind in Network::ALL {
+        let n = network(kind);
         let path = address_path(dir, n.name);
         let _ = std::fs::remove_file(&path);
         private_file(&path, &format!("{}\n", w.address(&n.params))).unwrap_or_else(|e| die(&format!("cannot write {}: {e}", path.display())));
@@ -143,8 +150,8 @@ pub fn read_locks(dir: &Path, net: &Net, primary: Hash256) -> Vec<Hash256> {
 /// Record that addresses `0..count` are in use, on both networks.
 fn write_address_list(dir: &Path, w: &Wallet, count: u32) {
     let locks: Vec<Hash256> = (0..count).map(|i| w.lock_at(i)).collect();
-    for regtest in [false, true] {
-        let n = network(regtest);
+    for kind in Network::ALL {
+        let n = network(kind);
         let path = address_list_path(dir, n.name);
         let text: String = locks.iter().map(|l| format!("{}\n", nothings_chain::address::encode(&n.params, l))).collect();
         let _ = std::fs::remove_file(&path);
@@ -152,10 +159,10 @@ fn write_address_list(dir: &Path, w: &Wallet, count: u32) {
     }
 }
 
-fn open_chain(dir: &Path, net: &Net, regtest: bool) -> PersistentChain {
+fn open_chain(dir: &Path, net: &Net) -> PersistentChain {
     let data = dir.join(net.name);
     private_dir(&data);
-    let genesis = if regtest { genesis::regtest(&net.params) } else { genesis::mainnet() };
+    let genesis = net.kind.genesis();
     PersistentChain::open(net.params.clone(), &data, &genesis, now()).unwrap_or_else(|e| {
         let hint = match e.to_string() {
             s if s.contains("ocked") => " (is a node already running on this folder? stop it with `nothings stop`)",
@@ -207,7 +214,7 @@ fn unexpected(args: &[String], topic: &str) {
 }
 
 fn version() {
-    let net = network(false);
+    let net = network(Network::Mainnet);
     let genesis = genesis::mainnet().header.hash();
     println!("{} {}", bold("nothings"), cli::VERSION);
     println!("  {}  {}", dim("commit    "), cli::COMMIT.unwrap_or("unknown"));
@@ -230,6 +237,14 @@ fn main() {
     let dir = arg_value(&mut args, "--dir").map(PathBuf::from).or_else(|| std::env::var_os("NOTHINGS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from));
     // NOTHINGS_REGTEST=1 does the same as --regtest (test containers set it once).
     let regtest = flag(&mut args, &["--regtest"]) || std::env::var("NOTHINGS_REGTEST").is_ok_and(|v| v == "1");
+    // NOTHINGS_TESTNET=1 does the same as --testnet.
+    let testnet = flag(&mut args, &["--testnet"]) || std::env::var("NOTHINGS_TESTNET").is_ok_and(|v| v == "1");
+    let kind = match (regtest, testnet) {
+        (true, true) => die("--regtest and --testnet exclude each other"),
+        (true, false) => Network::Regtest,
+        (false, true) => Network::Testnet,
+        (false, false) => Network::Mainnet,
+    };
     let want_help = flag(&mut args, &["-h", "--help"]);
     if flag(&mut args, &["-V", "--version"]) {
         return version();
@@ -239,7 +254,7 @@ fn main() {
     // usual steps instead of printing the help and vanishing.
     if cmd.is_none() && !want_help && cfg!(windows) && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         KEEP_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
-        start_menu(&dir.unwrap_or_else(default_dir), regtest);
+        start_menu(&dir.unwrap_or_else(default_dir), kind);
         wait_for_enter();
         return;
     }
@@ -248,12 +263,12 @@ fn main() {
         return;
     }
     let dir = dir.unwrap_or_else(default_dir);
-    let net = network(regtest);
+    let net = network(kind);
     match cmd.as_deref().unwrap_or_default() {
         "help" => print!("{}", cli::help(args.first().map(String::as_str))),
         "version" => version(),
-        "node" | "run" => node(&dir, regtest, args),
-        "wallet" => wallet_cmd(&dir, regtest, &args),
+        "node" | "run" => node(&dir, kind, args),
+        "wallet" => wallet_cmd(&dir, kind, &args),
         "status" => {
             unexpected(&args, "status");
             status(&dir, &net)
@@ -312,8 +327,8 @@ fn read_choice() -> String {
 
 /// What a double click opens: create or restore a wallet, then run the node, with or without
 /// mining. Every command stays available in a terminal (`nothings help`).
-fn start_menu(dir: &Path, regtest: bool) {
-    let net = network(regtest);
+fn start_menu(dir: &Path, kind: Network) {
+    let net = network(kind);
     print!("{}", cli::banner(Some(net.name)));
     loop {
         println!();
@@ -329,8 +344,8 @@ fn start_menu(dir: &Path, regtest: bool) {
             println!("  {}  Show every command", cyan("3"));
             println!("  {}  Close", cyan("Enter"));
             match read_choice().as_str() {
-                "1" => wallet_cmd(dir, regtest, &["new".to_string()]),
-                "2" => wallet_cmd(dir, regtest, &["restore".to_string()]),
+                "1" => wallet_cmd(dir, kind, &["new".to_string()]),
+                "2" => wallet_cmd(dir, kind, &["restore".to_string()]),
                 "3" => print!("{}", cli::help(None)),
                 "" => return,
                 other => println!("  {} `{other}`: type a number from the list", yellow("?")),
@@ -364,7 +379,7 @@ fn start_menu(dir: &Path, regtest: bool) {
   {}",
             dim("While it runs, `nothings status`, `send` and the rest work from another terminal.")
         );
-        return node(dir, regtest, opts.iter().map(ToString::to_string).collect());
+        return node(dir, kind, opts.iter().map(ToString::to_string).collect());
     }
 }
 
@@ -535,8 +550,8 @@ fn flood(dir: &Path, net: &Net, args: &[String]) {
     }
 }
 
-fn wallet_cmd(dir: &Path, regtest: bool, args: &[String]) {
-    let net = network(regtest);
+fn wallet_cmd(dir: &Path, kind: Network, args: &[String]) {
+    let net = network(kind);
     match args.first().map(String::as_str) {
         Some("new") => {
             require_tty("a new recovery phrase");
@@ -594,14 +609,14 @@ fn wallet_cmd(dir: &Path, regtest: bool, args: &[String]) {
         }
         Some("addresses") => match std::fs::read_to_string(address_list_path(dir, net.name)) {
             Ok(list) => print!("{list}"),
-            Err(_) => wallet_cmd(dir, regtest, &["address".to_string()]),
+            Err(_) => wallet_cmd(dir, kind, &["address".to_string()]),
         },
         // Find coins on addresses made earlier (after a restore). The node must be stopped.
         Some("rescan") => {
             let range: u32 = args.get(1).map(|v| v.parse().unwrap_or_else(|_| die("rescan takes a number of addresses"))).unwrap_or(100);
             let w = load_wallet(dir).unwrap_or_else(|e| die(&e));
             let locks: Vec<Hash256> = (0..range.clamp(1, MAX_ADDRESSES)).map(|i| w.lock_at(i)).collect();
-            let chain = open_chain(dir, &net, regtest);
+            let chain = open_chain(dir, &net);
             let found = chain.chain().utxos_for(&locks).unwrap_or_else(|e| die(&e.to_string()));
             let highest = found.iter().filter_map(|(_, e)| locks.iter().position(|l| *l == e.out.lock)).max().unwrap_or(0) as u32;
             let count = (highest + 1).max(address_count(dir));
@@ -631,8 +646,9 @@ fn log(line: &str) {
     println!("{}  {line}", dim(&cli::clock(now())));
 }
 
-fn node(dir: &Path, regtest: bool, mut args: Vec<String>) {
-    let net = Arc::new(network(regtest));
+fn node(dir: &Path, kind: Network, mut args: Vec<String>) {
+    let net = Arc::new(network(kind));
+    let regtest = kind == Network::Regtest;
     let mine = flag(&mut args, &["--mine"]);
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
     let gpu = flag(&mut args, &["--gpu"]);
@@ -646,7 +662,7 @@ fn node(dir: &Path, regtest: bool, mut args: Vec<String>) {
     let listen: Option<SocketAddr> = match arg_value(&mut args, "--listen") {
         _ if no_listen => None,
         Some(v) => Some(v.parse().unwrap_or_else(|_| die("--listen needs IP:PORT, for example 0.0.0.0:9000"))),
-        None => Some(SocketAddr::from(([0, 0, 0, 0], if regtest { 19000 } else { 9000 }))),
+        None => Some(SocketAddr::from(([0, 0, 0, 0], kind.default_port()))),
     };
     let connect: Vec<SocketAddr> = arg_values(&mut args, "--connect").iter().map(|v| v.parse().unwrap_or_else(|_| die("--connect needs IP:PORT"))).collect();
     unexpected(&args, "node");
@@ -661,10 +677,15 @@ fn node(dir: &Path, regtest: bool, mut args: Vec<String>) {
         write_addresses(dir, &w);
         println!("Made a test-network wallet in {} (regtest coins have no value).", dir.display());
     }
-    let address = std::fs::read_to_string(address_path(dir, net.name))
-        .unwrap_or_else(|_| die(&format!("no wallet in {}: run `nothings{} wallet new` first", dir.display(), if regtest { " --regtest" } else { "" })))
-        .trim()
-        .to_string();
+    // A wallet made before this network existed has no address files for it yet.
+    if !address_path(dir, net.name).exists()
+        && let Ok(w) = load_wallet(dir)
+    {
+        write_addresses(dir, &w);
+        write_address_list(dir, &w, address_count(dir));
+    }
+    let address =
+        std::fs::read_to_string(address_path(dir, net.name)).unwrap_or_else(|_| die(&format!("no wallet in {}: run `nothings{} wallet new` first", dir.display(), net_flag(&net)))).trim().to_string();
     let lock = nothings_chain::address::decode(&net.params, &address).unwrap_or_else(|e| die(&format!("bad address file: {e}")));
 
     if !KEEP_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
@@ -672,11 +693,16 @@ fn node(dir: &Path, regtest: bool, mut args: Vec<String>) {
     }
     println!();
     let data = dir.join(net.name);
-    let chain = open_chain(dir, &net, regtest);
+    let chain = open_chain(dir, &net);
     let pool = Mempool::new(MempoolConfig::for_params(&net.params));
     let mut cfg = NodeConfig { listen, connect: connect.clone(), peers_file: Some(data.join("peers.dat")), user_agent: format!("nothings/{}", cli::VERSION), ..NodeConfig::default() };
     if regtest {
         cfg = cfg.for_test_network();
+    }
+    // The built-in seeds help a new node find the network; with `--connect` it starts from
+    // the given peers instead (and learns the rest from them).
+    if connect.is_empty() {
+        cfg.dns_seeds = kind.seeds();
     }
     let node = Arc::new(Node::start(cfg, chain, pool).unwrap_or_else(|e| {
         let hint = if listen.is_some() { " (is another node using the port? pick another with --listen 0.0.0.0:PORT, or --no-listen)" } else { "" };

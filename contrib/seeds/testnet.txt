@@ -1,0 +1,4 @@
+# Seed nodes of the public test network, built into `nothings` and Nothings Core.
+# One host:port per line (an IP address or a DNS name, port 19100). See README.md here.
+#
+# Run a node that stays online? Add it below with a pull request.

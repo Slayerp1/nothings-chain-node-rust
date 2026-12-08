@@ -10,11 +10,11 @@ use crate::contracts::{self, Contract, ContractRow};
 use nothings_chain::address;
 use nothings_chain::address::AddressError;
 use nothings_chain::chain::UtxoEntry;
-use nothings_chain::genesis;
 use nothings_chain::hash::Hash256;
 use nothings_chain::mempool::{Mempool, MempoolConfig, MempoolError};
 use nothings_chain::miner::Miner;
 use nothings_chain::net::node::{Node, NodeConfig};
+use nothings_chain::network::Network;
 use nothings_chain::params::{COIN, Params};
 use nothings_chain::pow::nonblock_work;
 use nothings_chain::pst::PstError;
@@ -42,8 +42,8 @@ pub struct Net {
     pub params: Params,
 }
 
-pub fn network(regtest: bool) -> Net {
-    if regtest { Net { name: "regtest", params: Params::regtest() } } else { Net { name: "mainnet", params: Params::mainnet() } }
+pub fn network(kind: Network) -> Net {
+    Net { name: kind.name(), params: kind.params() }
 }
 
 /// `%APPDATA%\Nothings` on Windows, `~/Library/Application Support/Nothings` on macOS,
@@ -145,8 +145,13 @@ pub fn write_wallet(dir: &Path, w: &Wallet) -> Result<(), String> {
     private_dir(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let phrase = w.phrase();
     private_file(&phrase_path(dir), &format!("{}\n", *phrase)).map_err(|e| format!("cannot write the phrase file: {e}"))?;
-    for regtest in [false, true] {
-        let n = network(regtest);
+    write_addresses(dir, w)
+}
+
+/// The primary address on every network, next to the phrase (public data).
+fn write_addresses(dir: &Path, w: &Wallet) -> Result<(), String> {
+    for kind in Network::ALL {
+        let n = network(kind);
         let path = address_path(dir, n.name);
         let _ = std::fs::remove_file(&path);
         private_file(&path, &format!("{}\n", w.address(&n.params))).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
@@ -185,8 +190,8 @@ fn read_locks(dir: &Path, net: &Net, primary: Hash256) -> Vec<Hash256> {
 /// Record that addresses `0..count` are in use, on both networks.
 fn write_address_list(dir: &Path, w: &Wallet, count: u32) -> Result<(), String> {
     let locks: Vec<Hash256> = (0..count).map(|i| w.lock_at(i)).collect();
-    for regtest in [false, true] {
-        let n = network(regtest);
+    for kind in Network::ALL {
+        let n = network(kind);
         let path = address_list_path(dir, n.name);
         let text: String = locks.iter().map(|l| format!("{}\n", address::encode(&n.params, l))).collect();
         let _ = std::fs::remove_file(&path);
@@ -514,8 +519,8 @@ pub struct Core {
 /// A payment ready for review.
 /// Rename the chain folder of a network to `<network>.old-<unix time>` so the node can start a
 /// new one. Nothing is deleted; the wallet files sit outside this folder and stay.
-pub fn set_aside_chain(dir: &Path, regtest: bool) -> Result<(), String> {
-    let name = network(regtest).name;
+pub fn set_aside_chain(dir: &Path, kind: Network) -> Result<(), String> {
+    let name = kind.name();
     let (from, to) = (dir.join(name), dir.join(format!("{name}.old-{}", now())));
     std::fs::rename(&from, &to).map_err(|e| format!("cannot rename {} to {}: {e}", from.display(), to.display()))
 }
@@ -527,23 +532,31 @@ pub struct Quote {
 }
 
 /// The port nodes listen on by default.
-pub fn default_port(regtest: bool) -> u16 {
-    if regtest { 19000 } else { 9000 }
+pub fn default_port(kind: Network) -> u16 {
+    kind.default_port()
 }
 
 impl Core {
-    pub fn start(dir: &Path, regtest: bool, cfg: &Config, repaint: impl Fn() + Send + 'static) -> Result<Core, String> {
-        let net = Arc::new(network(regtest));
+    pub fn start(dir: &Path, kind: Network, cfg: &Config, repaint: impl Fn() + Send + 'static) -> Result<Core, String> {
+        let net = Arc::new(network(kind));
+        let regtest = kind == Network::Regtest;
+        // A wallet made before this network existed has no address file for it yet.
+        if !address_path(dir, net.name).exists()
+            && let Ok(w) = load_wallet(dir)
+        {
+            write_addresses(dir, &w)?;
+            write_address_list(dir, &w, address_count(dir))?;
+        }
         let address = std::fs::read_to_string(address_path(dir, net.name)).map_err(|_| "no wallet address file".to_string())?.trim().to_string();
         let lock = address::decode(&net.params, &address).map_err(|e| format!("bad address file: {e}"))?;
         let data = dir.join(net.name);
         private_dir(&data).map_err(|e| format!("cannot create {}: {e}", data.display()))?;
-        let genesis = if regtest { genesis::regtest(&net.params) } else { genesis::mainnet() };
+        let genesis = kind.genesis();
         let chain = PersistentChain::open(net.params.clone(), &data, &genesis, now()).map_err(|e| format!("cannot open the chain database in {}: {e}", data.display()))?;
         let pool = Mempool::new(MempoolConfig::for_params(&net.params));
         let (listen, listen_error) = if cfg.incoming {
             let addr = match cfg.listen.trim() {
-                "" => SocketAddr::from(([0, 0, 0, 0], default_port(regtest))),
+                "" => SocketAddr::from(([0, 0, 0, 0], default_port(kind))),
                 s => s.parse::<SocketAddr>().map_err(|_| format!("listen address '{s}' must look like 0.0.0.0:9000"))?,
             };
             // Another program (a second node, say) may hold the port: then run without
@@ -562,6 +575,10 @@ impl Core {
         let mut node_cfg = NodeConfig { listen, connect, peers_file: Some(data.join("peers.dat")), ..NodeConfig::default() };
         if regtest {
             node_cfg = node_cfg.for_test_network();
+        }
+        // The built-in seeds help a new node find the network; saved peers replace them.
+        if node_cfg.connect.is_empty() {
+            node_cfg.dns_seeds = kind.seeds();
         }
         let node = Arc::new(Node::start(node_cfg, chain, pool).map_err(|e| format!("cannot start the node: {e}"))?);
 
