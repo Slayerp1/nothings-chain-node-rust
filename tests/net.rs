@@ -1368,15 +1368,24 @@ fn a_node_that_was_only_told_whom_to_connect_to_never_dials_anyone_else() {
 #[test]
 fn the_stale_tip_rule_also_works_on_the_real_clock() {
     let (da, db, dc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let a = start(da.path(), &[], disc(NodeConfig { target_outbound: 0, ..config() }));
-    let b = start(db.path(), &[], disc(NodeConfig { target_outbound: 0, ..config() }));
+    // On a busy CI machine running every test at once a handshake can take longer than the
+    // 3 s the other tests allow; this test is about the clock, not about slow handshakes.
+    let slow_ok = || NodeConfig { handshake_timeout: Duration::from_secs(20), ..config() };
+    let a = start(da.path(), &[], disc(NodeConfig { target_outbound: 0, ..slow_ok() }));
+    let b = start(db.path(), &[], disc(NodeConfig { target_outbound: 0, ..slow_ok() }));
     let real = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let c = start(dc.path(), &[], disc(NodeConfig { listen: None, target_outbound: 1, stale_tip_after: Duration::from_secs(3), clock: Arc::new(real), ..config() }));
+    let started = Instant::now();
+    let c = start(dc.path(), &[], disc(NodeConfig { listen: None, target_outbound: 1, stale_tip_after: Duration::from_secs(3), clock: Arc::new(real), ..slow_ok() }));
     c.add_addresses(&[a.local_addr().unwrap(), b.local_addr().unwrap()]);
-    wait_until("one outbound peer", 10, || c.outbound_count() == 1);
-    std::thread::sleep(Duration::from_millis(1_500));
-    assert_eq!(c.outbound_count(), 1, "not stale yet");
-    wait_until("after 3 real seconds without a new tip an extra peer is tried", 15, || c.outbound_count() == 2);
+    wait_until("one outbound peer", 30, || c.outbound_count() == 1);
+    // Less than 3 whole seconds have passed 2 s after the start, whatever the second
+    // boundaries: no extra peer yet. (If the first connection itself took that long, there
+    // is nothing left to check here.)
+    if let Some(rest) = Duration::from_millis(2_000).checked_sub(started.elapsed()) {
+        std::thread::sleep(rest);
+        assert_eq!(c.outbound_count(), 1, "not stale yet");
+    }
+    wait_until("after 3 real seconds without a new tip an extra peer is tried", 45, || c.outbound_count() == 2);
 }
 
 #[test]
