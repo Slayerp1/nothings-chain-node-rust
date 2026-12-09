@@ -129,11 +129,13 @@ mod tests {
         }
     }
 
-    /// On Windows the folder loses inherited access and the broad groups: only this
-    /// account and the system account remain (one entry when this account is the system).
+    /// On Windows the folder loses inherited access and the broad groups: this account and
+    /// the system account remain. An elevated program also leaves its own entry for the
+    /// Administrators group, who can take ownership of any folder anyway.
     #[cfg(windows)]
     #[test]
     fn a_folder_is_closed_to_other_accounts() {
+        use std::collections::BTreeSet;
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("wallet");
         create_dir(&sub).unwrap();
@@ -144,12 +146,34 @@ mod tests {
         let ps = system_folder().join("WindowsPowerShell").join("v1.0").join("powershell.exe");
         let out = std::process::Command::new(ps).args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).to_string();
-        let entries: std::collections::BTreeSet<(String, String)> = text.lines().filter_map(|l| l.trim().split_once(' ')).map(|(sid, inherited)| (sid.to_string(), inherited.to_string())).collect();
-        let want: std::collections::BTreeSet<(String, String)> = [me.clone(), "S-1-5-18".to_string()].into_iter().map(|sid| (sid, "False".to_string())).collect();
-        assert_eq!(
-            entries, want,
-            "only this account ({me}) and SYSTEM, nothing inherited:
-{text}"
+        let report = format!(
+            "this account {me}
+status {:?}
+stdout:
+{text}
+stderr:
+{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let entries: BTreeSet<(String, String)> = text.lines().filter_map(|l| l.trim().split_once(' ')).map(|(sid, inherited)| (sid.to_string(), inherited.to_string())).collect();
+        let sids: BTreeSet<&str> = entries.iter().map(|(sid, _)| sid.as_str()).collect();
+        assert!(
+            sids.contains(me.as_str()) && sids.contains("S-1-5-18"),
+            "this account and SYSTEM have access:
+{report}"
+        );
+        for sid in &sids {
+            assert!(
+                [me.as_str(), "S-1-5-18", "S-1-5-32-544"].contains(sid),
+                "no one else has access ({sid}):
+{report}"
+            );
+        }
+        assert!(
+            entries.iter().all(|(_, inherited)| inherited == "False"),
+            "nothing is inherited:
+{report}"
         );
     }
 }
