@@ -42,3 +42,29 @@ jobs:
         run: cargo test --release --workspace
       - name: Server build (no desktop app)
         run: cargo build --release --no-default-features --bin nothings
+
+  # Licences, crate sources, duplicate versions and RustSec advisories (deny.toml).
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      # Same SHA-256 checkout as the test job: actions/checkout cannot fetch this repository yet.
+      - name: Checkout
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+        run: |
+          git init -q --object-format=sha256 .
+          AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n\r')
+          git -c http.extraheader="AUTHORIZATION: basic $AUTH" fetch -q --depth=1 "https://github.com/$REPO" "$REF"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: cargo-deny
+      - name: cargo deny check
+        run: cargo deny --locked check

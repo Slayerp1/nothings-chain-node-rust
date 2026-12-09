@@ -1,0 +1,40 @@
+# cargo-deny configuration: licences, crate sources, duplicate versions and advisories.
+# Run with `cargo deny check` (install: `cargo install --locked cargo-deny`).
+
+[graph]
+# Check every crate that can end up in a build, including the desktop app's.
+all-features = true
+
+[advisories]
+# Every RustSec advisory fails the check, except the ones accepted below with a reason.
+ignore = []
+
+[licenses]
+# Only the licences used by the current Cargo.lock. Adding a dependency with another licence
+# fails CI until the licence is reviewed and listed here.
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "OFL-1.1",          # egui's bundled default fonts
+    "Ubuntu-font-1.0",  # egui's bundled default fonts
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# The workspace crate `crates/gpu` is a path dependency without a version.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

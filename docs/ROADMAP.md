@@ -49,11 +49,15 @@ Done:
   replace an independent review (stage 8).
 - On Windows the data folder is closed to other accounts, as on Linux and macOS.
 - A password on the wallet file, Argon2id and XChaCha20-Poly1305 ([#1](https://github.com/ailewang/nothings-chain-node-rust/issues/1)).
+- `cargo deny check` in CI ([#3](https://github.com/ailewang/nothings-chain-node-rust/issues/3)): licences limited to the
+  ones in use (`deny.toml`), crates.io as the only source, RustSec advisories, and a warning for
+  duplicate crate versions. First run (2026-12-09, cargo-deny 0.22.3): advisories, bans,
+  licences and sources ok.
 
 Open:
 
 - Coverage-guided fuzzing (`cargo fuzz`, needs the nightly toolchain, easiest on Linux).
-- `cargo deny` (licences, sources, duplicate crates) ([#3](https://github.com/ailewang/nothings-chain-node-rust/issues/3)) and a reproducible build ([#4](https://github.com/ailewang/nothings-chain-node-rust/issues/4)).
+- A reproducible build ([#4](https://github.com/ailewang/nothings-chain-node-rust/issues/4)).
 - A full review of the network code (peer handling, sync, relay limits).
 - A decision about majority mining power (checkpoints, a maximum reorganisation depth, merged
   mining or another proof of work). Changing the proof of work is only cheap before launch
