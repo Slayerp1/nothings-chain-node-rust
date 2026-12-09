@@ -141,10 +141,12 @@ mod tests {
         create_dir(&sub).unwrap();
         let me = current_sid().unwrap();
         // Every entry as "SID inherited", by security id so names in any language compare.
-        let script =
-            format!("(Get-Acl -LiteralPath '{}').Access | ForEach-Object {{ $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value + ' ' + $_.IsInherited }}", sub.display());
+        let script = format!(
+            "(New-Object System.IO.DirectoryInfo '{}').GetAccessControl().GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object {{ $_.IdentityReference.Value + ' ' + $_.IsInherited }}",
+            sub.display()
+        );
         let ps = system_folder().join("WindowsPowerShell").join("v1.0").join("powershell.exe");
-        let out = std::process::Command::new(ps).args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().unwrap();
+        let out = std::process::Command::new(ps).args(["-NoProfile", "-NonInteractive", "-Command", &script]).env_remove("PSModulePath").output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).to_string();
         let report = format!(
             "this account {me}
