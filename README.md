@@ -71,12 +71,15 @@ The full list, with reasons, is in the [whitepaper](docs/WHITEPAPER.md), section
 The pictures below were taken on the private test network (`--regtest`), so the amounts are
 test coins.
 
-**First start.** Nothings Core creates a wallet or restores one from its 24 words.
+**First start.** Nothings Core creates a wallet or restores one from its 24 words, and offers a
+password that protects the wallet on disk; with a password the app locks itself after a pause.
 
 ![First start: create a new wallet or restore one](docs/images/welcome.png)
 
-**Sending.** Before anything leaves the wallet, the app shows the address, the amount, the fee
-and the message, and asks you to confirm.
+**Sending.** Choose the speed (slow, normal or fast) or your own fee rate, add a message or a
+small file (pictures are shrunk to fit), and tick "Send everything" to empty the wallet. Before
+anything leaves, the app shows the address, the amount, the fee and the message, and asks you to
+confirm.
 
 ![Review of a payment before it is sent](docs/images/send.png)
 
@@ -98,8 +101,9 @@ node by its address.
 
 ![Peers tab](docs/images/peers.png)
 
-**Settings.** Language (English or Russian), theme, scale, mining on start, incoming
-connections, the listen address and the data folder.
+**Settings.** Language (English or Russian), theme, scale, wallet password and auto-lock, an
+optional daily check for new releases on GitHub (it only opens the release page), mining on
+start, incoming connections, the listen address and the data folder.
 
 ![Settings tab](docs/images/settings.png)
 
@@ -200,5 +204,6 @@ a public issue. To contribute code, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The fonts in `assets/fonts` are under the SIL Open Font License
-([assets/fonts/OFL-Geist.txt](assets/fonts/OFL-Geist.txt)).
+MIT, see [LICENSE](LICENSE). The font in `assets/fonts` is under the SIL Open Font License
+([assets/fonts/OFL-Geist.txt](assets/fonts/OFL-Geist.txt)); the icons are Lucide, under the ISC
+license ([assets/fonts/LICENSE-lucide.txt](assets/fonts/LICENSE-lucide.txt)).

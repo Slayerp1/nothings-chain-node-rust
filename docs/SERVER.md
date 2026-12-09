@@ -48,6 +48,7 @@ sudo nothingsctl status              # height, peers, mining, balance
 sudo nothingsctl peers
 sudo nothingsctl history
 sudo nothingsctl send ADDRESS 1.5    # shows the fee and asks first
+sudo nothingsctl send ADDRESS 1.5 --fee fast   # slow, normal (default), fast or a rate
 sudo nothingsctl mining on|off
 journalctl -u nothings -f            # the node's own lines
 sudo systemctl stop nothings         # stops cleanly (TERM), saves its state
@@ -68,7 +69,9 @@ new`, open port 19100 instead of 9000 (`sudo ufw allow 19100/tcp`), and restart 
 then `sudo systemctl restart nothings`. `nothings help node` lists every option.
 
 **Keep the wallet safe.** The 24 words are stored in `/var/lib/nothings/wallet.phrase`
-without a password: anyone with root on the server can spend from it. Keep only what you need
+without a password by default: anyone with root on the server can spend from it. `sudo
+nothingsctl wallet password` sets one; it is then asked for before every payment and before the
+words are shown, and a copy of the file is useless without it. Keep only what you need
 on a server wallet, and keep the 24 words on paper, not on the server.
 
 ## Without systemd, or for a quick try

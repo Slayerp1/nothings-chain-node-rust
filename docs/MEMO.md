@@ -15,6 +15,13 @@ GIF). Base64 makes data a third larger, and fees are paid per byte, so it only
 costs more. A wallet or website may convert to base64 to display the picture
 (for example in a `data:` URL), never to store it on the chain.
 
+## In Nothings Core
+
+Nothings Core attaches a picture or a file in the send form. A picture is shrunk and
+recompressed until it fits the 32 KiB relay limit; other files are deflated when that helps,
+and are refused if they still do not fit. A received file is shown or saved, never opened by
+the app. The terminal program sends text only (`--memo`, up to 80 bytes).
+
 ## Rough sizes (typical)
 
 | Image | WebP | PNG | JPEG |
